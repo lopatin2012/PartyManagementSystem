@@ -798,6 +798,22 @@ class ResolveDesyncUipsTests(TestCase):
             _collect_uip_codes([uip])[str(uip.id)], applied_code,
         )
 
+    def test_collect_uip_codes_prefers_registration_code(self):
+        """Код из отчёта (в т.ч. общего резерва) проверяется первым."""
+        from app_cz.services.party_service import _collect_uip_codes
+
+        uip = self._uip('04601751026019260101500320000000')
+        self._party_with_code(
+            uip, '010460175102601921PENDING1', index='1',
+        )
+        uip.registration_code = '010460175102601921REPORT1'
+        uip.save(update_fields=['registration_code'])
+
+        self.assertEqual(
+            _collect_uip_codes([uip])[str(uip.id)],
+            '010460175102601921REPORT1',
+        )
+
     def test_register_with_applied_code_uses_db_uuid_type(self):
         """Регистрация по коду работает и для только что созданного УИП."""
         from app_cz.services.party_service import (
@@ -836,6 +852,75 @@ class ResolveDesyncUipsTests(TestCase):
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(uip.is_desync)
+
+    def test_pending_code_absent_fresh_reserve_registers(self):
+        """Код не нанесён, но номера нет в резерве, а резерв свежий."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+        self._party_with_code(uip, '010460175102601921CODE0001')
+
+        result = self._resolve(
+            {'010460175102601921CODE0001': 'EMITTED'}, reserved=(),
+        )
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_pending_code_in_reserve_clears_desync(self):
+        """Код не нанесён, но номер всё ещё в резерве ЧЗ — это норма."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+        self._party_with_code(uip, '010460175102601921CODE0001')
+
+        result = self._resolve(
+            {'010460175102601921CODE0001': 'EMITTED'},
+            reserved={uip.number},
+        )
+
+        self.assertEqual(result['desync_cleared'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertFalse(uip.is_desync)
+
+    def test_pending_code_absent_burned_reserve_keeps_desync(self):
+        """Резерв старше 30 дней мог сгореть — не регистрируем."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=31),
+        )
+        self._party_with_code(uip, '010460175102601921CODE0001')
+
+        result = self._resolve(
+            {'010460175102601921CODE0001': 'EMITTED'}, reserved=(),
+        )
+
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
+    def test_registration_code_confirms_without_local_codes(self):
+        """Сохранённый код отчёта проверяется в ЧЗ, даже если CISCode нет."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+        uip.registration_code = '010460175102601921REPORT1'
+        uip.save(update_fields=['registration_code'])
+
+        result = self._resolve(
+            {'010460175102601921REPORT1': 'APPLIED'}, reserved=(),
+        )
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
 
     def test_no_codes_and_list_unavailable_keeps_desync(self):
         uip = self._uip('04601751026019260101500320000000')
@@ -1488,6 +1573,9 @@ class RegisterUipReserveConfirmationTests(TestCase):
         self.assertTrue(result['registered'])
         self.uip.refresh_from_db()
         self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertEqual(
+            self.uip.registration_code, '010460175102601921CODE0001',
+        )
 
     def test_not_registered_when_still_reserved(self):
         result = self._register({self.NUMBER})
@@ -1518,14 +1606,13 @@ class RegisterUipReserveConfirmationTests(TestCase):
 
 
 class ReleaseUipCodeSourceTests(TestCase):
-    """Аварийное снятие с резерва: короткий срок — код из общего резерва."""
+    """Аварийное снятие с резерва: 1 код = 1 УИП, локальные коды в приоритете."""
 
     NUMBER = '04601751026019260101500320000000'
 
     def setUp(self):
         self.sku = _create_sku()
-        self.sku.product.shelf_life_in_days = 40
-        self.sku.product.save(update_fields=['shelf_life_in_days'])
+        self.packaging = self.sku.product.packagings.first()
         self.uip = UIP.objects.create(
             product_sku=self.sku,
             number=self.NUMBER,
@@ -1533,7 +1620,7 @@ class ReleaseUipCodeSourceTests(TestCase):
             reservation_date=timezone.now().date(),
             production_date=timezone.now().date(),
         )
-        ProductionParty.objects.create(
+        self.party = ProductionParty.objects.create(
             uip=self.uip,
             production_party='1',
             external_number_task='task-1',
@@ -1558,25 +1645,26 @@ class ReleaseUipCodeSourceTests(TestCase):
 
         return result, report, gtin, task
 
-    def test_short_shelf_life_uses_general_reserve(self):
+    def test_uses_local_task_code_before_factory(self):
+        CISCode.objects.create(
+            production_party=self.party,
+            product_packaging=self.packaging,
+            code='010460175102601921LOCAL001',
+            level=PackagingLevelChoices.UNIT,
+            production_status=ProductionCodeStatusChoices.PENDING,
+        )
+
         result, report, gtin, task = self._release()
 
         self.assertTrue(result['released'])
-        self.assertEqual(report.call_args.kwargs['sntins'], ['GTINCODE'])
-        gtin.assert_called_once()
+        self.assertEqual(
+            report.call_args.kwargs['sntins'],
+            ['010460175102601921LOCAL001'],
+        )
         task.assert_not_called()
+        gtin.assert_not_called()
 
-    def test_short_shelf_life_falls_back_to_task_code(self):
-        result, report, gtin, task = self._release(gtin_code=None)
-
-        self.assertTrue(result['released'])
-        self.assertEqual(report.call_args.kwargs['sntins'], ['TASKCODE'])
-        task.assert_called_once()
-
-    def test_long_shelf_life_uses_task_code(self):
-        self.sku.product.shelf_life_in_days = 41
-        self.sku.product.save(update_fields=['shelf_life_in_days'])
-
+    def test_uses_task_code_when_no_local_codes(self):
         result, report, gtin, task = self._release()
 
         self.assertTrue(result['released'])
@@ -1584,17 +1672,13 @@ class ReleaseUipCodeSourceTests(TestCase):
         task.assert_called_once()
         gtin.assert_not_called()
 
-    def test_short_shelf_life_boundary(self):
-        from app_cz.services.reserve_monitor import _is_short_shelf_life
+    def test_falls_back_to_general_reserve_without_task_code(self):
+        result, report, gtin, task = self._release(task_code=None)
 
-        uip = UIP.objects.select_related('product_sku__product').get(
-            pk=self.uip.pk,
-        )
-        self.assertTrue(_is_short_shelf_life(uip))
-
-        uip.product_sku.product.shelf_life_in_days = 41
-        uip.product_sku.product.save(update_fields=['shelf_life_in_days'])
-        self.assertFalse(_is_short_shelf_life(uip))
+        self.assertTrue(result['released'])
+        self.assertEqual(report.call_args.kwargs['sntins'], ['GTINCODE'])
+        task.assert_called_once()
+        gtin.assert_called_once()
 
     def test_emergency_release_batch_is_1000(self):
         from app_cz.services import reserve_monitor
@@ -1652,6 +1736,43 @@ class ReleaseObsoleteReservedUipsTests(TestCase):
         for uip in self.uips:
             uip.refresh_from_db()
             self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+
+    def test_reserve_list_requested_per_chunk(self):
+        """Подтверждение идёт чанками — при падении теряется не весь пакет."""
+        from app_cz.services import reserve_monitor
+
+        third = UIP.objects.create(
+            product_sku=self.sku,
+            number=f'{self.NUMBER[:-2]}03',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+            reservation_date=timezone.now().date() - timedelta(days=26),
+            production_date=timezone.now().date(),
+        )
+        ProductionParty.objects.create(
+            uip=third,
+            production_party='3',
+            external_number_task='task-3',
+            expiration_datetime=timezone.now(),
+        )
+
+        with patch.object(
+            reserve_monitor, 'RELEASE_CONFIRM_CHUNK_SIZE', 2,
+        ), patch.object(
+            reserve_monitor, 'send_application_report',
+            return_value={'has_error': False},
+        ), patch.object(
+            reserve_monitor, '_fetch_code_for_task', return_value='CODE',
+        ), patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value=set(),
+        ) as reserved:
+            result = reserve_monitor.release_obsolete_reserved_uips(
+                max_uips=10,
+            )
+
+        self.assertEqual(result['total'], 3)
+        self.assertEqual(result['released'], 3)
+        self.assertEqual(reserved.call_count, 2)
 
 
 class BuildLocalPartyNumberNaturaTests(TestCase):
@@ -3432,17 +3553,18 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(self.uip.is_desync)
 
-    def test_failed_reserve_absent_exactly_30_days_keeps_desync(self):
-        """Ровно 30 дней — уже не «моложе», регистрацию не подтверждаем."""
+    def test_failed_reserve_absent_exactly_30_days_registers(self):
+        """Ровно 30 дней — резерв ещё не сгорел, номер использован."""
         self.uip.reservation_date = timezone.now().date() - timedelta(days=30)
         self.uip.save(update_fields=['reservation_date'])
 
         response = self._failed_reserve(set())
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['result'], 'desync')
+        self.assertEqual(response.json()['result'], 'registered')
         self.uip.refresh_from_db()
-        self.assertTrue(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""

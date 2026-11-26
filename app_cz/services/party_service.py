@@ -1470,6 +1470,12 @@ def _collect_uip_codes(uips: list) -> dict:
         )
         for uip_id, code in fallback_rows:
             codes_by_uip.setdefault(str(uip_id), code)
+
+    # Код, которым уже отправляли отчёт (в т.ч. из общего резерва), имеет
+    # приоритет: именно его статус в ЧЗ подтверждает регистрацию.
+    for uip in uips:
+        if uip.registration_code:
+            codes_by_uip[str(uip.id)] = uip.registration_code
     return codes_by_uip
 
 
