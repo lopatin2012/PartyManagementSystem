@@ -1602,6 +1602,58 @@ class ReleaseUipCodeSourceTests(TestCase):
         self.assertEqual(reserve_monitor.RELEASE_BATCH_SIZE, 1000)
 
 
+class ReleaseObsoleteReservedUipsTests(TestCase):
+    """Массовое снятие: список резерва запрашивается один раз на пакет."""
+
+    NUMBER = '04601751026019260101500320000000'
+
+    def setUp(self):
+        self.sku = _create_sku()
+        self.uips = []
+        for index in (1, 2):
+            uip = UIP.objects.create(
+                product_sku=self.sku,
+                number=f'{self.NUMBER[:-2]}{index:02d}',
+                status=PartyStatusChoices.RESERVED_LOCAL,
+                # Попадает в порог снятия (за 5 дней до сгорания), но ещё
+                # не сгорел: до 30 дней с резервирования остаётся запас.
+                reservation_date=timezone.now().date() - timedelta(days=26),
+                production_date=timezone.now().date(),
+            )
+            ProductionParty.objects.create(
+                uip=uip,
+                production_party=str(index),
+                external_number_task=f'task-{index}',
+                expiration_datetime=timezone.now(),
+            )
+            self.uips.append(uip)
+
+    def test_single_reserve_list_request_for_batch(self):
+        from app_cz.services import reserve_monitor
+
+        with patch.object(
+            reserve_monitor, 'send_application_report',
+            return_value={'has_error': False},
+        ) as report, patch.object(
+            reserve_monitor, '_fetch_code_for_task', return_value='CODE',
+        ), patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value=set(),
+        ) as reserved:
+            result = reserve_monitor.release_obsolete_reserved_uips(
+                max_uips=10,
+            )
+
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['released'], 2)
+        self.assertEqual(result['failed'], 0)
+        self.assertEqual(report.call_count, 2)
+        self.assertEqual(reserved.call_count, 1)
+        for uip in self.uips:
+            uip.refresh_from_db()
+            self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+
+
 class BuildLocalPartyNumberNaturaTests(TestCase):
     """Локальный УИП формата «НатураПРО» (type_formation_uip=4)."""
 
@@ -3859,6 +3911,63 @@ class SendReportTokenTests(TestCase):
                 exp_date='2027-01-01',
                 batch_number='1',
             )
+
+
+class SuzRequestRateLimitTests(TestCase):
+    """Массовые запросы к СУЗ/ЧЗ идут через лимит 10 запросов в секунду."""
+
+    def setUp(self):
+        SUZAccount.objects.create(
+            is_active=True,
+            certificate_name='Сертификат',
+            serial_number='SN-RATE',
+            inn='1234567890',
+            oms_id='oms',
+            device_name='device',
+            connection_identifier='conn',
+            dynamic_token='token',
+            token_expires_at=timezone.now() + timedelta(hours=2),
+        )
+
+    @patch('app_cz.services.code_client.wait_suz_request')
+    @patch('app_cz.services.code_client.external_http.post')
+    @patch(
+        'app_cz.services.code_client.unpinned_signed_data',
+        return_value=(None, 'signature'),
+    )
+    def test_utilisation_report_waits(self, mock_sign, mock_post, mock_wait):
+        from app_cz.services.code_client import send_application_report
+
+        response = Mock(status_code=200, text='')
+        response.json.return_value = {}
+        mock_post.return_value = response
+
+        result = send_application_report(
+            sntins=['010460175102601921CODE0001'],
+            exp_date='2027-01-01',
+            batch_number='1',
+        )
+
+        self.assertFalse(result['has_error'])
+        mock_wait.assert_called_once_with('/api/v3/utilisation')
+
+    @patch('app_cz.services.party_service.wait_suz_request')
+    @patch('app_cz.services.party_service.external_http.get')
+    @patch('app_cz.services.party_service.get_true_api_session_token')
+    def test_reserve_list_waits(self, mock_token, mock_get, mock_wait):
+        from app_cz.services.party_service import get_all_reserved_parties
+
+        mock_token.return_value = {'token': 'token'}
+        response = Mock(status_code=200, text='')
+        response.json.return_value = {'partyNumberInfo': []}
+        mock_get.return_value = response
+
+        result = get_all_reserved_parties()
+
+        self.assertFalse(result['is_error'])
+        mock_wait.assert_called_once_with(
+            '/api/v3/true-api/party-numbers/list'
+        )
 
 
 class NationalCatalogTokenRetryTests(SimpleTestCase):
