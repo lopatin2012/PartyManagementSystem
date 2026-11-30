@@ -266,15 +266,12 @@ def _reserve_age_allows_registration(uip: UIP, burn_days: int) -> bool:
 
     Если с резервирования прошло меньше burn_days, номер ещё не мог сгореть:
     его исчезновение из резерва означает регистрацию. Ровно burn_days и
-    больше — уже не «точно не сгорел». Если даты резервирования нет, берём
-    created_at: УИП, созданный меньше burn_days назад, точно не сгорел.
+    больше — уже не «точно не сгорел». Без даты резервирования не гадаем:
+    такой УИП, скорее всего, черновик, и регистрировать его нельзя.
     """
-    reserve_date = uip.reservation_date or (
-        uip.created_at.date() if uip.created_at else None
-    )
-    if reserve_date is None:
+    if not uip.reservation_date:
         return False
-    age_days = (timezone.now().date() - reserve_date).days
+    age_days = (timezone.now().date() - uip.reservation_date).days
     return 0 <= age_days < burn_days
 
 

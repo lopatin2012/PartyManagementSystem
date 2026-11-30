@@ -942,30 +942,16 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertFalse(uip.is_desync)
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
-    def test_no_codes_absent_recent_creation_registers(self):
-        """Нет даты резерва, но created_at моложе 30 дней — точно не сгорел."""
+    def test_no_codes_absent_from_reserve_keeps_desync(self):
+        """Без даты резерва нельзя утверждать, что УИП зарегистрирован."""
         uip = self._uip('04601751026019260101500320000000')
-
-        result = self._resolve(reserved=())
-
-        self.assertEqual(result['registered'], 1)
-        uip.refresh_from_db()
-        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
-        self.assertFalse(uip.is_desync)
-
-    def test_no_codes_absent_old_creation_keeps_desync(self):
-        """Нет даты резерва и created_at старше 30 дней — не гадаем."""
-        uip = self._uip('04601751026019260101500320000000')
-        UIP.objects.filter(pk=uip.pk).update(
-            created_at=timezone.now() - timedelta(days=31),
-        )
-        uip.refresh_from_db()
 
         result = self._resolve(reserved=())
 
         self.assertEqual(result['registered'], 0)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(uip.is_desync)
 
     def test_no_codes_absent_fresh_reserve_registers(self):
@@ -3658,7 +3644,6 @@ class CheckUipCzEndpointTests(TestCase):
             number='04601751026019260101500320000000',
             status=PartyStatusChoices.RESERVED_LOCAL,
             is_desync=True,
-            reservation_date=timezone.now().date() - timedelta(days=31),
         )
         self.url = '/cz/api/check-uip-cz/'
 
