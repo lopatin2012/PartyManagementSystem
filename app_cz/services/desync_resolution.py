@@ -449,6 +449,9 @@ def reconcile_desync_uips() -> dict:
         'checked': 0,
         'confirmed': 0,
         'registered': 0,
+        'with_codes': 0,
+        'stale': 0,
+        'mismatch': 0,
         'desync_cleared': 0,
         'remaining': 0,
         'message': '',
@@ -512,13 +515,20 @@ def reconcile_desync_uips() -> dict:
                 summary['desync_cleared'] += int(desync_cleared)
                 if not status_changed and not desync_cleared:
                     summary['remaining'] += 1
+            elif has_codes:
+                # Есть коды — нужен разбор по коду (/cises/info) или
+                # массовая проверка, автоматически не регистрируем.
+                summary['with_codes'] += 1
+                summary['remaining'] += 1
             else:
+                summary['stale'] += 1
                 summary['remaining'] += 1
             continue
 
         if uip.status not in RESERVED_STATUSES:
             # registered/closed/archived, но номер всё ещё в резерве ЧЗ:
             # это реальный рассинхрон, автоматически статус не меняем.
+            summary['mismatch'] += 1
             summary['remaining'] += 1
             continue
 
@@ -535,7 +545,10 @@ def reconcile_desync_uips() -> dict:
     summary['message'] = (
         f'Сверка рассинхрона: проверено {summary["checked"]}, '
         f'подтверждено в резерве {summary["confirmed"]}, '
-        f'зарегистрировано по отсутствию в резерве {summary["registered"]}, '
+        f'зарегистрировано без кодов {summary["registered"]}, '
+        f'с кодами (нужен разбор) {summary["with_codes"]}, '
+        f'просрочено/без даты {summary["stale"]}, '
+        f'обратный рассинхрон {summary["mismatch"]}, '
         f'снят флаг у {summary["desync_cleared"]}, '
         f'осталось {summary["remaining"]}'
     )

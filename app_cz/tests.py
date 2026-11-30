@@ -1171,6 +1171,7 @@ class ReconcileDesyncUipsTests(TestCase):
         result = self._reconcile(set())
 
         self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['with_codes'], 1)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
@@ -1184,6 +1185,7 @@ class ReconcileDesyncUipsTests(TestCase):
         result = self._reconcile(set())
 
         self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['stale'], 1)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
@@ -1193,6 +1195,7 @@ class ReconcileDesyncUipsTests(TestCase):
 
         result = self._reconcile({self.NUMBER})
 
+        self.assertEqual(result['mismatch'], 1)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
