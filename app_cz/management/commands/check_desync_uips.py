@@ -18,11 +18,19 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        from django.db.models import Q
+        from django.utils import timezone
+
+        from app_cz.enums import SHORT_SHELF_LIFE_RESERVE_FROM
         from app_cz.services.desync_resolution import check_uip_in_cz
-        from app_cz.services.party_service import get_reserved_party_numbers
+        from app_cz.services.party_service import (
+            get_reserved_party_numbers,
+            uip_draft_shelf_life_days,
+        )
         from app_uip.models import PartyStatusChoices, UIP
 
         limit = options['limit'] or 0
+        draft_days = uip_draft_shelf_life_days()
         queryset = (
             UIP.objects
             .filter(
@@ -31,6 +39,11 @@ class Command(BaseCommand):
                     PartyStatusChoices.RESERVED_CZ,
                     PartyStatusChoices.RESERVED_LOCAL,
                 ],
+                production_date__gte=timezone.now().date(),
+            )
+            .filter(
+                Q(product_sku__product__shelf_life_in_days__gt=draft_days)
+                | Q(production_date__gte=SHORT_SHELF_LIFE_RESERVE_FROM)
             )
             .order_by('updated_at')
         )

@@ -26,6 +26,7 @@
 
 import logging
 
+from django.db.models import Q
 from django.utils import timezone
 
 from app_cz.models import CISCode, CISCodesStatusChoices, ProductionCodeStatusChoices
@@ -262,6 +263,31 @@ def _set_reserved(uip: UIP, source: str, note: str) -> tuple:
     return status_changed, _clear_desync(uip)
 
 
+def _is_production_outdated(uip: UIP) -> bool:
+    """Дата производства уже прошла — перерезервировать УИП нет смысла."""
+    return bool(
+        uip.production_date
+        and uip.production_date < timezone.now().date()
+    )
+
+
+def _can_reserve_by_shelf_life(uip: UIP) -> bool:
+    """
+    Подлежит ли УИП резервированию по сроку годности и дате производства.
+
+    Короткий срок (<=40 дней) до 01.03.2027 не резервируется — такие УИП
+    не трогаем автоматически, чтобы не создавать лишний резерв.
+    """
+    if not uip.product_sku_id:
+        return False
+    from app_cz.services.party_service import should_reserve_in_cz
+
+    try:
+        return should_reserve_in_cz(uip.product_sku, uip.production_date)
+    except (AttributeError, TypeError):
+        return False
+
+
 def _reserve_age_allows_registration(uip: UIP, burn_days: int) -> bool:
     """
     Мог ли номер быть использован, а не сгореть.
@@ -324,12 +350,22 @@ def check_uip_in_cz(
     from app_cz.services.reserve_monitor import BURN_DAYS
 
     product_group = uip.product_sku.product.group
+    outdated = _is_production_outdated(uip)
 
-    # Прямое резервирование в ЧЗ (без проверки локальных дубликатов).
-    result = reserve_party_numbers_cz(
-        product_group=product_group,
-        party_numbers=[uip.number],
-    )
+    if outdated:
+        # Устаревший УИП не перерезервируем: проверяем только код и список
+        # резерва. Если номер свободен — оставляем в рассинхроне.
+        result = {
+            'is_error': True,
+            'error_kind': 'outdated',
+            'message_error': 'Дата производства уже прошла',
+        }
+    else:
+        # Прямое резервирование в ЧЗ (без проверки локальных дубликатов).
+        result = reserve_party_numbers_cz(
+            product_group=product_group,
+            party_numbers=[uip.number],
+        )
 
     if not result.get('is_error'):
         uip.reservation_date = timezone.now().date()
@@ -373,14 +409,22 @@ def check_uip_in_cz(
     if reserved_numbers is None:
         reserved_numbers = get_reserved_party_numbers()
     if reserved_numbers is None:
-        return {
-            'is_error': False,
-            'result': 'desync',
-            'message': (
+        if outdated:
+            message = (
+                f'УИП {uip.number} устарел (дата производства '
+                f'{uip.production_date:%d.%m.%Y}), перерезервирование не '
+                f'выполняется; список резерва ЧЗ недоступен.'
+            )
+        else:
+            message = (
                 'ЧЗ не дал зарезервировать номер, код регистрацию не '
                 'подтверждает, и список резерва ЧЗ недоступен — УИП '
                 'остаётся в рассинхроне.'
-            ),
+            )
+        return {
+            'is_error': False,
+            'result': 'desync',
+            'message': message,
             'number': uip.number,
             'new_status': uip.status,
         }
@@ -421,6 +465,19 @@ def check_uip_in_cz(
             'new_status': uip.status,
         }
 
+    if outdated:
+        return {
+            'is_error': False,
+            'result': 'desync',
+            'message': (
+                f'УИП {uip.number} устарел (дата производства '
+                f'{uip.production_date:%d.%m.%Y}), перерезервирование не '
+                f'выполняется — УИП остаётся в рассинхроне.'
+            ),
+            'number': uip.number,
+            'new_status': uip.status,
+        }
+
     return {
         'is_error': False,
         'result': 'desync',
@@ -439,9 +496,12 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
     Периодическое перерезервирование УИП в рассинхроне.
 
     Берёт `reserved_*` с известной датой резервирования (включая старше
-    30 дней), самые старые — первыми, и для каждого запускает
-    `check_uip_in_cz`: попытка резерва → код → список резерва.
-    УИП без даты резерва не трогаем — это, скорее всего, черновик.
+    30 дней), датой производства не раньше сегодняшней и продукт, который
+    вообще подлежит резервированию по сроку годности (<=40 дней — только
+    с 01.03.2027), самые старые — первыми, и для каждого запускает
+    `check_uip_in_cz`: попытка резерва → код → список резерва. УИП без даты
+    резерва, с прошедшей датой производства или коротким сроком годности
+    до 01.03.2027 не трогаем.
 
     :param max_uips: максимум УИП за прогон.
     :return: сводка.
@@ -456,12 +516,22 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
         'message': '',
     }
 
+    from app_cz.enums import SHORT_SHELF_LIFE_RESERVE_FROM
+    from app_cz.services.party_service import uip_draft_shelf_life_days
+
+    today = timezone.now().date()
+    draft_days = uip_draft_shelf_life_days()
     uips = list(
         UIP.objects
         .filter(
             is_desync=True,
             status__in=RESERVED_STATUSES,
             reservation_date__isnull=False,
+            production_date__gte=today,
+        )
+        .filter(
+            Q(product_sku__product__shelf_life_in_days__gt=draft_days)
+            | Q(production_date__gte=SHORT_SHELF_LIFE_RESERVE_FROM)
         )
         .select_related('product_sku__product')
         .order_by('reservation_date', 'created_at')[:max_uips]
@@ -535,6 +605,7 @@ def reconcile_desync_uips() -> dict:
         'confirmed': 0,
         'registered': 0,
         'with_codes': 0,
+        'not_reservable': 0,
         'stale': 0,
         'no_reservation_date': 0,
         'old_reserve': 0,
@@ -584,8 +655,10 @@ def reconcile_desync_uips() -> dict:
                 .filter(production_party__uip=uip)
                 .exists()
             )
-            if not has_codes and _reserve_age_allows_registration(
-                uip, BURN_DAYS
+            if (
+                not has_codes
+                and _reserve_age_allows_registration(uip, BURN_DAYS)
+                and _can_reserve_by_shelf_life(uip)
             ):
                 # Кода нет, номера нет в резерве, резерв моложе BURN_DAYS:
                 # номер не мог сгореть — значит, его использовали.
@@ -606,6 +679,11 @@ def reconcile_desync_uips() -> dict:
                 # Есть коды — нужен разбор по коду (/cises/info) или
                 # массовая проверка, автоматически не регистрируем.
                 summary['with_codes'] += 1
+                summary['remaining'] += 1
+            elif not _can_reserve_by_shelf_life(uip):
+                # Короткий срок годности до 01.03.2027 — оставляем для
+                # ручного разбора, автоматически не регистрируем.
+                summary['not_reservable'] += 1
                 summary['remaining'] += 1
             else:
                 summary['stale'] += 1
@@ -638,6 +716,7 @@ def reconcile_desync_uips() -> dict:
         f'подтверждено в резерве {summary["confirmed"]}, '
         f'зарегистрировано без кодов {summary["registered"]}, '
         f'с кодами (нужен разбор) {summary["with_codes"]}, '
+        f'не подлежат резерву по сроку {summary["not_reservable"]}, '
         f'просрочено/без даты {summary["stale"]} '
         f'(без даты {summary["no_reservation_date"]}, '
         f'старше 30 дней {summary["old_reserve"]}), '
@@ -733,8 +812,10 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
                     uip, source='sync', note=RESERVED_NOTE,
                 )
                 summary['reserved'] += int(status_changed)
-            elif not codes and _reserve_age_allows_registration(
-                uip, BURN_DAYS
+            elif (
+                not codes
+                and _reserve_age_allows_registration(uip, BURN_DAYS)
+                and _can_reserve_by_shelf_life(uip)
             ):
                 # Кода нет, номера нет в резерве, но резерв моложе BURN_DAYS:
                 # номер не мог сгореть — значит, его использовали.

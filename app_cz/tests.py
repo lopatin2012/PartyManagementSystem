@@ -670,6 +670,8 @@ class ResolveDesyncUipsTests(TestCase):
 
     def setUp(self):
         self.sku = _create_sku()
+        self.sku.product.shelf_life_in_days = 45
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
         self.packaging = self.sku.product.packagings.first()
 
     def _uip(self, number, status=PartyStatusChoices.RESERVED_LOCAL,
@@ -982,6 +984,22 @@ class ResolveDesyncUipsTests(TestCase):
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
 
+    def test_no_codes_absent_short_shelf_keeps_desync(self):
+        """Срок годности <=40 до 01.03.2027 — автоматически не регистрируем."""
+        self.sku.product.shelf_life_in_days = 14
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
     def test_burned_reserved_uip_is_not_auto_rere_reserved(self):
         """Сгоревший резерв автоматически не перерезервируется."""
         today = timezone.now().date()
@@ -1111,6 +1129,8 @@ class ReconcileDesyncUipsTests(TestCase):
 
     def setUp(self):
         self.sku = _create_sku()
+        self.sku.product.shelf_life_in_days = 45
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
 
     def _uip(self, status=PartyStatusChoices.RESERVED_LOCAL):
         return UIP.objects.create(
@@ -1153,6 +1173,19 @@ class ReconcileDesyncUipsTests(TestCase):
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
         self.assertFalse(uip.is_desync)
+
+    def test_absent_short_shelf_stays_desync(self):
+        """Срок годности <=40 до 01.03.2027 — не регистрируем автоматически."""
+        self.sku.product.shelf_life_in_days = 14
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
+        uip = self._uip()
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['not_reservable'], 1)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
 
     def test_absent_with_code_stays_desync(self):
         """Код есть — ждём разбора по коду, автоматически не регистрируем."""
@@ -1258,15 +1291,17 @@ class VerifyDesyncUipsTests(TestCase):
 
     def setUp(self):
         self.sku = _create_sku()
+        self.sku.product.shelf_life_in_days = 45
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
 
-    def _uip(self, index=0, reservation_date=None):
+    def _uip(self, index=0, reservation_date=None, production_date=None):
         return UIP.objects.create(
             product_sku=self.sku,
             number=f'{self.NUMBER[:-2]}{index:02d}',
             status=PartyStatusChoices.RESERVED_LOCAL,
             is_desync=True,
             reservation_date=reservation_date,
-            production_date=timezone.now().date(),
+            production_date=production_date or timezone.now().date(),
         )
 
     def _verify(self, reserve_result, reserved=(), max_uips=200):
@@ -1322,6 +1357,34 @@ class VerifyDesyncUipsTests(TestCase):
         reserve.assert_not_called()
         self.assertEqual(result['checked'], 0)
 
+    def test_uip_with_past_production_date_skipped(self):
+        self._uip(
+            reservation_date=timezone.now().date() - timedelta(days=5),
+            production_date=timezone.now().date() - timedelta(days=1),
+        )
+
+        result, reserve = self._verify(
+            {'is_error': False, 'lst_party_number_info': []},
+        )
+
+        reserve.assert_not_called()
+        self.assertEqual(result['checked'], 0)
+
+    def test_short_shelf_life_before_march_2027_skipped(self):
+        """Срок годности <=40 до 01.03.2027 — резерв не трогаем."""
+        self.sku.product.shelf_life_in_days = 40
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
+        self._uip(
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+
+        result, reserve = self._verify(
+            {'is_error': False, 'lst_party_number_info': []},
+        )
+
+        reserve.assert_not_called()
+        self.assertEqual(result['checked'], 0)
+
     def test_limit_batch(self):
         for index in range(3):
             self._uip(
@@ -1342,6 +1405,8 @@ class CheckDesyncUipsCommandTests(TestCase):
 
     def setUp(self):
         self.sku = _create_sku()
+        self.sku.product.shelf_life_in_days = 45
+        self.sku.product.save(update_fields=['shelf_life_in_days'])
         self.uip = UIP.objects.create(
             product_sku=self.sku,
             number='04601751026019260101500320000000',
@@ -3929,6 +3994,55 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(response.json()['result'], 'registered')
         self.uip.refresh_from_db()
         self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
+
+    def test_outdated_uip_not_rere_reserved(self):
+        """Дата производства в прошлом — резерв не трогаем."""
+        self._login()
+        self.uip.production_date = timezone.now().date() - timedelta(days=1)
+        self.uip.save(update_fields=['production_date'])
+
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
+        ) as reserve, patch(
+            'app_cz.services.code_status.get_cises_statuses',
+            return_value={},
+        ), patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value=set(),
+        ):
+            response = self.client.post(
+                self.url, data={'uip_id': str(self.uip.id)},
+                content_type='application/json',
+            )
+
+        reserve.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['result'], 'desync')
+
+    def test_outdated_uip_in_reserve_clears_desync(self):
+        """Устаревший, но реально зарезервированный номер — не трогаем."""
+        self._login()
+        self.uip.production_date = timezone.now().date() - timedelta(days=1)
+        self.uip.save(update_fields=['production_date'])
+
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
+        ) as reserve, patch(
+            'app_cz.services.code_status.get_cises_statuses',
+            return_value={},
+        ), patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value={self.uip.number},
+        ):
+            response = self.client.post(
+                self.url, data={'uip_id': str(self.uip.id)},
+                content_type='application/json',
+            )
+
+        reserve.assert_not_called()
+        self.assertEqual(response.json()['result'], 'reserved')
+        self.uip.refresh_from_db()
         self.assertFalse(self.uip.is_desync)
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
