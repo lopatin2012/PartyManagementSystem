@@ -25,6 +25,7 @@ def get_scheduled_tasks() -> dict:
         cleanup_stale_drafts_task,
         close_unused_registered_uips_task,
         prune_request_metrics_task,
+        reconcile_desync_uips_task,
         refresh_suz_token_task,
         reserve_required_drafts_task,
         resolve_desync_uips_task,
@@ -52,6 +53,7 @@ def get_scheduled_tasks() -> dict:
         'check_suz_orders': check_suz_orders_task,
         # 'register_reserved_uips' отключена (26.11.2026) — см. SCHEDULE.
         'reserve_required_drafts': reserve_required_drafts_task,
+        'reconcile_desync_uips': reconcile_desync_uips_task,
         'resolve_desync_uips': resolve_desync_uips_task,
         'sync_parties': sync_parties_task,
         'check_system_health': check_system_health_task,
