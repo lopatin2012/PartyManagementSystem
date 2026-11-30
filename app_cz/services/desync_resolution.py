@@ -397,21 +397,23 @@ def check_uip_in_cz(
             'new_status': uip.status,
         }
 
-    if _reserve_age_allows_registration(uip, BURN_DAYS):
+    if result.get('error_kind', 'cz') == 'cz':
+        # ЧЗ отказал в резервировании, а номера нет в списке резерва:
+        # значит, номер занят — УИП уже зарегистрирован/использован.
         register_desync_uip(
             uip,
             source=source,
             note=(
-                'Проверка в ЧЗ: номера нет в резерве, с резервирования прошло '
-                f'меньше {BURN_DAYS} дней — УИП зарегистрирован'
+                'Проверка в ЧЗ: резерв невозможен, номера нет в списке '
+                'резерва — УИП зарегистрирован'
             ),
         )
         return {
             'is_error': False,
             'result': 'registered',
             'message': (
-                f'УИП {uip.number} зарегистрирован: номера нет в резерве '
-                f'ЧЗ, а с резервирования прошло меньше {BURN_DAYS} дней.'
+                f'УИП {uip.number} зарегистрирован: ЧЗ не дал зарезервировать '
+                f'номер, и в списке резерва его нет.'
             ),
             'number': uip.number,
             'new_status': uip.status,

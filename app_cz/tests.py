@@ -1289,6 +1289,59 @@ class CheckDesyncUipsCommandTests(TestCase):
         self.assertIn('зарегистрировано: 1', out.getvalue())
 
 
+class ReservePartyNumbersCzErrorKindTests(SimpleTestCase):
+    """Классификация отказа проверки резерва в ЧЗ."""
+
+    PARTY = '04601751028990261011134240000000'
+
+    def _call(self, response):
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch(
+            'app_cz.services.party_service.external_http.post',
+            return_value=response,
+        ):
+            return party_service.reserve_party_numbers_cz(
+                product_group='milk', party_numbers=[self.PARTY],
+            )
+
+    def _response(self, status_code, body):
+        response = Mock(status_code=status_code, text=json.dumps(body))
+        response.json.return_value = body
+        return response
+
+    def test_occupied_number_is_cz_error(self):
+        result = self._call(self._response(400, {
+            'error_message': 'Номер партии уже занят',
+        }))
+
+        self.assertEqual(result['error_kind'], 'cz')
+
+    def test_limit_error_is_not_occupancy(self):
+        result = self._call(self._response(400, {
+            'error_message': 'Превышен доступный лимит резерва партий',
+        }))
+
+        self.assertEqual(result['error_kind'], 'validation')
+
+    def test_network_error_is_network(self):
+        import requests
+
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch(
+            'app_cz.services.party_service.external_http.post',
+            side_effect=requests.exceptions.ConnectionError('boom'),
+        ):
+            result = party_service.reserve_party_numbers_cz(
+                product_group='milk', party_numbers=[self.PARTY],
+            )
+
+        self.assertEqual(result['error_kind'], 'network')
+
+
 class SyncPartiesFormatDetectionTests(TestCase):
     """Пункт 2: формат УИП из ЧЗ (локальный vs сгенерированный ЧЗ)."""
 
@@ -3683,12 +3736,15 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertFalse(self.uip.is_desync)
 
-    def _failed_reserve(self, reserved_numbers):
+    def _failed_reserve(self, reserved_numbers, error_kind=None):
         """Отказ резерва + код не подтверждён; задаём ответ списка резерва ЧЗ."""
         self._login()
+        error = {'is_error': True, 'message_error': 'Номер уже занят'}
+        if error_kind:
+            error['error_kind'] = error_kind
         with patch(
             'app_cz.services.party_service.reserve_party_numbers_cz',
-            return_value={'is_error': True, 'message_error': 'Номер уже занят'},
+            return_value=error,
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
             return_value={},
@@ -3713,13 +3769,24 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertFalse(self.uip.is_desync)
 
-    def test_failed_reserve_number_not_in_cz_keeps_desync(self):
-        """Номера нет в резерве, но код не подтверждён → не регистрируем."""
+    def test_failed_reserve_number_not_in_cz_registers(self):
+        """ЧЗ не дал зарезервировать, номера нет в резерве → зарегистрирован."""
         response = self._failed_reserve(set())
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertFalse(body['is_error'])
+        self.assertEqual(body['result'], 'registered')
+        self.uip.refresh_from_db()
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
+
+    def test_failed_reserve_network_keeps_desync(self):
+        """Сетевая ошибка — не признак занятого номера."""
+        response = self._failed_reserve(set(), error_kind='network')
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
         self.assertEqual(body['result'], 'desync')
         self.uip.refresh_from_db()
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
@@ -3751,8 +3818,8 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
         self.assertFalse(self.uip.is_desync)
 
-    def test_failed_reserve_absent_old_reserve_keeps_desync(self):
-        """Резерв старше 30 дней мог сгореть → не регистрируем."""
+    def test_failed_reserve_absent_old_reserve_registers(self):
+        """Отказ резерва + номера нет в резерве → зарегистрирован, даже старый."""
         self.uip.reservation_date = timezone.now().date() - timedelta(days=31)
         self.uip.save(update_fields=['reservation_date'])
 
@@ -3760,23 +3827,23 @@ class CheckUipCzEndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body['result'], 'desync')
+        self.assertEqual(body['result'], 'registered')
         self.uip.refresh_from_db()
-        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
-        self.assertTrue(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
 
-    def test_failed_reserve_absent_exactly_30_days_keeps_desync(self):
-        """Ровно 30 дней — уже не «точно не сгорел», не регистрируем."""
+    def test_failed_reserve_absent_exactly_30_days_registers(self):
+        """Отказ резерва + номера нет в резерве → зарегистрирован."""
         self.uip.reservation_date = timezone.now().date() - timedelta(days=30)
         self.uip.save(update_fields=['reservation_date'])
 
         response = self._failed_reserve(set())
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['result'], 'desync')
+        self.assertEqual(response.json()['result'], 'registered')
         self.uip.refresh_from_db()
-        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
-        self.assertTrue(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""
@@ -3792,7 +3859,7 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertFalse(self.uip.is_desync)
 
-    def test_draft_not_in_cz_reserve_keeps_desync(self):
+    def test_draft_not_in_cz_reserve_becomes_registered(self):
         self.uip.status = PartyStatusChoices.DRAFT
         self.uip.save(update_fields=['status'])
 
@@ -3800,10 +3867,10 @@ class CheckUipCzEndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body['result'], 'desync')
+        self.assertEqual(body['result'], 'registered')
         self.uip.refresh_from_db()
-        self.assertEqual(self.uip.status, PartyStatusChoices.DRAFT)
-        self.assertTrue(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
 
     def test_draft_with_applied_code_becomes_registered(self):
         """Черновик с нанесённым (В обороте) кодом → registered."""

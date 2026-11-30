@@ -864,7 +864,7 @@ def reserve_party_numbers_cz(
     напрямую. Успех — номер был свободен (резерв снят/не было), ошибка ЧЗ —
     номер уже зарегистрирован/занят.
 
-    :return: {'is_error': bool, 'message_error': str,
+    :return: {'is_error': bool, 'error_kind': str, 'message_error': str,
               'lst_party_number_info': list}
     """
     if not party_numbers:
@@ -923,11 +923,32 @@ def reserve_party_numbers_cz(
                 body = response.json()
             except ValueError:
                 body = {}
+            detail = _extract_cz_error(
+                body, response.status_code, response.text,
+            )
+            error_kind = 'cz'
+            lower = detail.lower()
+            if response.status_code == 401:
+                error_kind = 'token'
+            elif response.status_code == 403:
+                error_kind = 'access'
+            elif response.status_code in (429,) or response.status_code >= 500:
+                error_kind = 'network'
+            elif response.status_code == 400 and (
+                'лимит' in lower
+                or 'некоррект' in lower
+                or 'не найден' in lower
+                or 'недоступ' in lower
+                or 'не соответств' in lower
+                or 'товарн' in lower
+            ):
+                # Не «номер занят», а проблема запроса/лимита: вывод о
+                # регистрации по такому отказу делать нельзя.
+                error_kind = 'validation'
             return {
                 'is_error': True,
-                'message_error': _extract_cz_error(
-                    body, response.status_code, response.text,
-                ),
+                'error_kind': error_kind,
+                'message_error': detail,
                 'http_status': response.status_code,
             }
 
@@ -940,6 +961,7 @@ def reserve_party_numbers_cz(
         logger.error(f'Сетевая ошибка при проверке номера в ЧЗ: {e}')
         return {
             'is_error': True,
+            'error_kind': 'network',
             'message_error': f'Ошибка соединения с ЧЗ: {str(e)}',
         }
 
