@@ -320,15 +320,26 @@ curl "http://<host>:<port>/uip/api/v1/search/?q=04601751026019260101500320000000
 
 ## Версионирование
 
-Версия формируется автоматически из git-тегов (setuptools-scm) при сборке `pip install -e .`:
+Версия показывается в `/health/`, `/helper/api/v1/status_service/` и в футере
+страниц. Источники по убыванию приоритета (`config/versioning.py`):
 
-- Исправление бага (`fix`): `1.0.0` → `1.0.1`
-- Новая функциональность (`feat`): `1.0.0` → `1.1.0`
-- Поднятие версии тегом: `git tag -a v2.0.0 -m "Release version 2.0.0"`
+1. `SERVICE_VERSION` из окружения — его выставляют `deploy.sh` / `deploy.ps1`
+   (`git describe --tags --always --dirty`);
+2. git каталога проекта — версия меняется при каждом `git pull`: с тегами
+   `v2.0.0-12-gabc1234`, без тегов — хеш коммита (`abc1234`), с локальными
+   изменениями — суффикс `-dirty`;
+3. `config/_version.py` от setuptools-scm (`pip install -e .`) — когда git
+   недоступен (например, в собранном Docker-образе);
+4. `0.0.0-dev`, если ничего не доступно.
 
-При деплое `deploy.sh` / `deploy.ps1` передают в контейнер `SERVICE_VERSION`
-(`git describe --tags --always --dirty`). `/health/` показывает её, а не
-устаревший `config/_version.py`, который виден через volume mount.
+`config/_version.py` обновляется только повторным `pip install -e .`, поэтому
+он больше не перекрывает git. В Docker-образ версия передаётся при сборке
+(`build.args.SERVICE_VERSION` в `docker-compose.yml`) — `.git` в контекст
+сборки не попадает.
+
+Релиз: `git tag -a v2.0.0 -m "Release version 2.0.0"`. Префиксы коммитов
+(`Feat:` / `Fix:`) — соглашение об именовании, а не автоматический bump:
+без тегов версия остаётся хешем коммита.
 
 ## Прочее
 

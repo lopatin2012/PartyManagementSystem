@@ -244,8 +244,12 @@ Docker — не основной dev-поток.
 
 ## Версионирование
 
-- setuptools-scm, версия из git-тегов в `config/_version.py`.
-- Префиксы коммитов: `Feat:` / `Fix:` / `Docs:` (`fix` → patch, `feat` → minor).
+- setuptools-scm генерирует `config/_version.py` при `pip install -e .` (версия из git-тегов).
+- Актуальную версию для `/health/` и футера определяет `config/versioning.py`:
+  `SERVICE_VERSION` (деплой) → git текущего каталога → `config/_version.py` → `0.0.0-dev`.
+  git важнее файла: файл обновляется только повторным `pip install -e .` и
+  после `git pull` остаётся старым. Без тегов версия — хеш коммита.
+- Префиксы коммитов: `Feat:` / `Fix:` / `Docs:` (соглашение, автоматического bump нет).
 - Релиз: `git tag -a v2.0.0 -m "..."`.
 
 ## Диагностика
