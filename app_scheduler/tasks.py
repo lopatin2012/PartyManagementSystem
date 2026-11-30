@@ -84,7 +84,47 @@ def cleanup_expired_reserved_uips_task() -> dict:
     """
     from app_uip.models import UIP, UIPStatusLog, PartyStatusChoices
 
-    threshold = timezone.now() - timedelta(days=30)
+    now = timezone.now()
+    threshold = now - timedelta(days=30)
+
+    # 0. Снимаем устаревший рассинхрон у уже удалённых/черновиков — независимо
+    #    от того, есть ли сейчас что удалять.
+    stale_desync = list(
+        UIP.objects.filter(
+            status__in=[PartyStatusChoices.DRAFT, PartyStatusChoices.DELETED],
+            is_desync=True,
+        ).values_list('id', 'status')
+    )
+    if stale_desync:
+        UIP.objects.filter(
+            id__in=[uip_id for uip_id, _ in stale_desync],
+        ).update(is_desync=False, updated_at=now)
+        UIPStatusLog.objects.bulk_create([
+            UIPStatusLog(
+                uip_id=uip_id,
+                from_status=status,
+                to_status=status,
+                source='auto',
+                note='Сброс рассинхрона: статус не меняется, флаг снят',
+            )
+            for uip_id, status in stale_desync
+        ], batch_size=BATCH_SIZE)
+        logger.info(
+            f'Сброшен рассинхрон у черновиков/удалённых УИП: '
+            f'{len(stale_desync)}'
+        )
+        from app_event.utils import log_event
+
+        log_event(
+            'uip',
+            'info',
+            f'Сброс рассинхрона у черновиков/удалённых УИП: '
+            f'{len(stale_desync)}',
+            metadata={
+                'count': len(stale_desync),
+                'statuses': sorted({status for _, status in stale_desync}),
+            },
+        )
 
     # 1. Находим все подходящие УИП одним запросом.
     expired_uips = list(
@@ -99,22 +139,30 @@ def cleanup_expired_reserved_uips_task() -> dict:
                 reservation_date__isnull=True,
                 created_at__date__lt=threshold.date(),
             )
-        ).values_list('id', 'status')
+        ).values_list('id', 'status', 'is_desync')
     )
 
     if not expired_uips:
         message = 'Нет УИП для удаления (30 дней без регистрации)'
         logger.info(message)
-        return {'deleted': 0, 'message': message}
+        return {
+            'deleted': 0,
+            'desync_cleared': len(stale_desync),
+            'message': message,
+        }
 
-    # 2. Собираем ID и старые статусы для логов.
-    uip_ids = [uip_id for uip_id, _ in expired_uips]
-    old_statuses = {uip_id: status for uip_id, status in expired_uips}
+    # 2. Собираем ID, старые статусы и флаг рассинхрона для логов.
+    uip_ids = [uip_id for uip_id, _, _ in expired_uips]
+    old_statuses = {uip_id: status for uip_id, status, _ in expired_uips}
+    was_desync = {
+        uip_id: is_desync for uip_id, _, is_desync in expired_uips
+    }
 
-    # 3. Обновление статусов.
+    # 3. Обновление статусов: удалённый УИП не должен оставаться в рассинхроне.
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
         status=PartyStatusChoices.DELETED,
-        updated_at=timezone.now(),
+        is_desync=False,
+        updated_at=now,
     )
 
     # 4. Создание логов.
@@ -124,15 +172,43 @@ def cleanup_expired_reserved_uips_task() -> dict:
             from_status=old_statuses[uip_id],
             to_status=PartyStatusChoices.DELETED,
             source='auto',
-            note='Автоматическое удаление: 30 дней без регистрации (отсутствует отчёт о нанесении)',
+            note=(
+                'Автоматическое удаление: 30 дней без регистрации '
+                '(отсутствует отчёт о нанесении)'
+                + ('; снят флаг рассинхрона' if was_desync[uip_id] else '')
+            ),
         )
         for uip_id in uip_ids
     ]
     UIPStatusLog.objects.bulk_create(log_entries, batch_size=BATCH_SIZE)
 
-    message = f'Удалено УИП без регистрации: {updated_count}'
+    expired_desync = sum(
+        1 for is_desync in was_desync.values() if is_desync
+    )
+    desync_cleared = len(stale_desync) + expired_desync
+    message = (
+        f'Удалено УИП без регистрации: {updated_count}; '
+        f'сброшен рассинхрон: {desync_cleared}'
+    )
     logger.info(message)
-    return {'deleted': updated_count, 'message': message}
+    if expired_desync:
+        from app_event.utils import log_event
+
+        log_event(
+            'uip',
+            'info',
+            f'Удаление УИП без регистрации со снятием рассинхрона: '
+            f'{expired_desync}',
+            metadata={
+                'deleted': updated_count,
+                'desync_cleared': expired_desync,
+            },
+        )
+    return {
+        'deleted': updated_count,
+        'desync_cleared': desync_cleared,
+        'message': message,
+    }
 
 
 @task(queue_name='default')
@@ -289,7 +365,7 @@ def cleanup_stale_drafts_task() -> dict:
             status=PartyStatusChoices.DRAFT,
             production_date__isnull=False,
             production_date__lt=threshold,
-        ).values_list('id', 'status')
+        ).values_list('id', 'status', 'is_desync')
     )
 
     if not stale_drafts:
@@ -299,11 +375,15 @@ def cleanup_stale_drafts_task() -> dict:
         logger.info(message)
         return {'deleted': 0, 'message': message}
 
-    uip_ids = [uip_id for uip_id, _ in stale_drafts]
-    old_statuses = {uip_id: status for uip_id, status in stale_drafts}
+    uip_ids = [uip_id for uip_id, _, _ in stale_drafts]
+    old_statuses = {uip_id: status for uip_id, status, _ in stale_drafts}
+    was_desync = {
+        uip_id: is_desync for uip_id, _, is_desync in stale_drafts
+    }
 
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
         status=PartyStatusChoices.DELETED,
+        is_desync=False,
         updated_at=timezone.now(),
     )
 
@@ -316,6 +396,7 @@ def cleanup_stale_drafts_task() -> dict:
             note=(
                 f'Автоматическое удаление устаревшего черновика: '
                 f'дата производства прошла более {days} дней назад'
+                + ('; снят флаг рассинхрона' if was_desync[uip_id] else '')
             ),
         )
         for uip_id in uip_ids
