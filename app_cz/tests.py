@@ -1250,11 +1250,13 @@ class CleanupExpiredReservedNoDateTests(TestCase):
     def setUp(self):
         self.sku = _create_sku()
 
-    def _uip(self, created_at=None):
+    def _uip(self, created_at=None, status=PartyStatusChoices.RESERVED_LOCAL,
+             is_desync=False):
         uip = UIP.objects.create(
             product_sku=self.sku,
             number='04601751026019260101500320000000',
-            status=PartyStatusChoices.RESERVED_LOCAL,
+            status=status,
+            is_desync=is_desync,
         )
         if created_at is not None:
             UIP.objects.filter(pk=uip.pk).update(created_at=created_at)
@@ -1263,15 +1265,26 @@ class CleanupExpiredReservedNoDateTests(TestCase):
 
     def test_old_no_reservation_date_deleted(self):
         from app_scheduler.tasks import cleanup_expired_reserved_uips_task
+        from app_uip.models import UIPStatusLog
 
         uip = self._uip(
             created_at=timezone.now() - timedelta(days=31),
+            is_desync=True,
         )
 
-        cleanup_expired_reserved_uips_task.func()
+        result = cleanup_expired_reserved_uips_task.func()
 
+        self.assertEqual(result['desync_cleared'], 1)
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.DELETED)
+        self.assertFalse(uip.is_desync)
+        log = UIPStatusLog.objects.get(uip=uip)
+        self.assertIn('снят флаг рассинхрона', log.note)
+        from app_event.models import EventLog
+
+        self.assertTrue(
+            EventLog.objects.filter(module='uip').exists()
+        )
 
     def test_recent_no_reservation_date_kept(self):
         from app_scheduler.tasks import cleanup_expired_reserved_uips_task
@@ -1282,6 +1295,31 @@ class CleanupExpiredReservedNoDateTests(TestCase):
 
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+
+    def test_existing_deleted_desync_cleared_with_log(self):
+        from app_scheduler.tasks import cleanup_expired_reserved_uips_task
+        from app_uip.models import UIPStatusLog
+
+        uip = self._uip(
+            status=PartyStatusChoices.DELETED,
+            is_desync=True,
+        )
+
+        result = cleanup_expired_reserved_uips_task.func()
+
+        self.assertEqual(result['desync_cleared'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.DELETED)
+        self.assertFalse(uip.is_desync)
+        log = UIPStatusLog.objects.get(uip=uip)
+        self.assertEqual(log.from_status, PartyStatusChoices.DELETED)
+        self.assertEqual(log.to_status, PartyStatusChoices.DELETED)
+        self.assertIn('Сброс рассинхрона', log.note)
+        from app_event.models import EventLog
+
+        self.assertTrue(
+            EventLog.objects.filter(module='uip').exists()
+        )
 
 
 class VerifyDesyncUipsTests(TestCase):
@@ -3996,15 +4034,42 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
         self.assertFalse(self.uip.is_desync)
 
-    def test_outdated_uip_not_rere_reserved(self):
-        """Дата производства в прошлом — резерв не трогаем."""
+    def test_outdated_uip_manual_still_reserves(self):
+        """Ручная проверка игнорирует дату производства и пробует резерв."""
         self._login()
         self.uip.production_date = timezone.now().date() - timedelta(days=1)
         self.uip.save(update_fields=['production_date'])
 
         with patch(
             'app_cz.services.party_service.reserve_party_numbers_cz',
-        ) as reserve, patch(
+            return_value={'is_error': False, 'lst_party_number_info': []},
+        ) as reserve:
+            response = self.client.post(
+                self.url, data={'uip_id': str(self.uip.id)},
+                content_type='application/json',
+            )
+
+        reserve.assert_called_once()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['result'], 'reserved')
+        self.uip.refresh_from_db()
+        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertFalse(self.uip.is_desync)
+
+    def test_outdated_uip_manual_refusal_absent_registers(self):
+        """Ручная проверка: отказ + номера нет в резерве → registered."""
+        self._login()
+        self.uip.production_date = timezone.now().date() - timedelta(days=1)
+        self.uip.save(update_fields=['production_date'])
+
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
+            return_value={
+                'is_error': True,
+                'error_kind': 'cz',
+                'message_error': 'Номер уже занят',
+            },
+        ), patch(
             'app_cz.services.code_status.get_cises_statuses',
             return_value={},
         ), patch(
@@ -4016,18 +4081,24 @@ class CheckUipCzEndpointTests(TestCase):
                 content_type='application/json',
             )
 
-        reserve.assert_not_called()
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['result'], 'desync')
+        self.assertEqual(response.json()['result'], 'registered')
+        self.uip.refresh_from_db()
+        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(self.uip.is_desync)
 
     def test_outdated_uip_in_reserve_clears_desync(self):
-        """Устаревший, но реально зарезервированный номер — не трогаем."""
+        """Устаревший, но реально зарезервированный номер — reserved."""
         self._login()
         self.uip.production_date = timezone.now().date() - timedelta(days=1)
         self.uip.save(update_fields=['production_date'])
 
         with patch(
             'app_cz.services.party_service.reserve_party_numbers_cz',
+            return_value={
+                'is_error': True,
+                'error_kind': 'cz',
+                'message_error': 'Номер уже в резерве',
+            },
         ) as reserve, patch(
             'app_cz.services.code_status.get_cises_statuses',
             return_value={},
@@ -4040,7 +4111,7 @@ class CheckUipCzEndpointTests(TestCase):
                 content_type='application/json',
             )
 
-        reserve.assert_not_called()
+        reserve.assert_called_once()
         self.assertEqual(response.json()['result'], 'reserved')
         self.uip.refresh_from_db()
         self.assertFalse(self.uip.is_desync)

@@ -1018,6 +1018,9 @@ def api_check_uip_cz(request):
         changed_by=(
             request.user if request.user.is_authenticated else None
         ),
+        # Ручная проверка не смотрит на дату производства: админ сам решает,
+        # что делать с устаревшим УИП.
+        ignore_production_date=True,
     )
     return Response(result, status=status.HTTP_200_OK)
 

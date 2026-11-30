@@ -308,6 +308,7 @@ def check_uip_in_cz(
         source: str = 'api',
         changed_by=None,
         reserved_numbers=None,
+        ignore_production_date: bool = False,
 ) -> dict:
     """
     Проверяет один УИП в ЧЗ (как кнопка «Проверить в ЧЗ»).
@@ -350,7 +351,9 @@ def check_uip_in_cz(
     from app_cz.services.reserve_monitor import BURN_DAYS
 
     product_group = uip.product_sku.product.group
-    outdated = _is_production_outdated(uip)
+    outdated = (
+        _is_production_outdated(uip) and not ignore_production_date
+    )
 
     if outdated:
         # Устаревший УИП не перерезервируем: проверяем только код и список
