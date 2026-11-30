@@ -18,6 +18,9 @@ import os
 from dotenv import load_dotenv
 import psycopg
 
+# Версия сервиса: окружение → git → config/_version.py → 0.0.0-dev.
+from config.versioning import get_service_version
+
 # Импорт переменных. Загружаем .env до чтения SERVICE_VERSION, чтобы
 # переменная из .env тоже могла переопределить версию.
 dotenv_path = os.path.join(os.path.dirname(__file__), '.env')
@@ -29,18 +32,11 @@ def _service_version() -> str:
     """
     Версия сервиса для /health/.
 
-    SERVICE_VERSION из окружения важнее config/_version.py: в Docker
-    каталог проекта примонтирован с хоста, и сгенерированный файл версии
-    может остаться от предыдущего запуска pip install -e .
+    Логика выбора источников (окружение → git → config/_version.py) вынесена
+    в config/versioning.py: в Docker каталог проекта примонтирован с хоста, и
+    сгенерированный файл версии может остаться от предыдущего `pip install -e .`.
     """
-    env_version = os.getenv('SERVICE_VERSION', '').strip()
-    if env_version:
-        return env_version
-    try:
-        from ._version import version
-    except ImportError:
-        return '0.0.0-dev'
-    return version
+    return get_service_version()
 
 
 SERVICE_VERSION = _service_version()

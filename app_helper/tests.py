@@ -13,23 +13,96 @@ from app_helper import (
     external_http, load_tracker, metrics, middleware, service_helper,
 )
 from config import settings as project_settings
+from config import versioning
 
 
 class ServiceVersionTests(SimpleTestCase):
-    """Версия для /health/: окружение важнее config/_version.py."""
+    """Версия сервиса: окружение → git → config/_version.py → 0.0.0-dev."""
+
+    @staticmethod
+    def _env(version: str = ''):
+        return patch.dict(os.environ, {'SERVICE_VERSION': version})
 
     def test_env_version_has_priority(self):
-        with patch.dict(os.environ, {'SERVICE_VERSION': 'v2.0.0-12-gabc'}):
+        with self._env('  v2.0.0-12-gabc  '), patch(
+            'config.versioning.get_git_version', return_value='abc1234',
+        ), patch(
+            'config.versioning.get_file_version', return_value='0.1.0',
+        ):
             self.assertEqual(
                 project_settings._service_version(), 'v2.0.0-12-gabc',
             )
 
-    def test_empty_env_falls_back_to_file_version(self):
-        with patch.dict(os.environ, {'SERVICE_VERSION': ''}):
-            version = project_settings._service_version()
+    def test_git_version_beats_stale_generated_file(self):
+        """git важнее config/_version.py: файл от pip install -e . устаревает."""
+        with self._env(''), patch(
+            'config.versioning.get_git_version',
+            return_value='abc1234-dirty',
+        ), patch(
+            'config.versioning.get_file_version', return_value='0.0.0',
+        ):
+            self.assertEqual(
+                versioning.get_service_version(), 'abc1234-dirty',
+            )
 
-        self.assertTrue(version)
-        self.assertNotEqual(version, '')
+    def test_file_version_used_without_git(self):
+        with self._env(''), patch(
+            'config.versioning.get_git_version', return_value='',
+        ), patch(
+            'config.versioning.get_file_version',
+            return_value='0.1.dev75+g82884e651',
+        ):
+            self.assertEqual(
+                versioning.get_service_version(), '0.1.dev75+g82884e651',
+            )
+
+    def test_fallback_when_nothing_available(self):
+        with self._env(''), patch(
+            'config.versioning.get_git_version', return_value='',
+        ), patch(
+            'config.versioning.get_file_version', return_value='',
+        ):
+            self.assertEqual(versioning.get_service_version(), '0.0.0-dev')
+
+    def test_foreign_cached_version_module_is_ignored(self):
+        """`config._version` из чужой копии проекта (editable src/) не считается."""
+        class StaleModule:
+            __file__ = str(
+                versioning.PROJECT_ROOT / '.venv' / 'src' / 'old'
+                / 'config' / '_version.py'
+            )
+            version = '0.1.dev75+g82884e651'
+
+        with patch(
+            'config.versioning.importlib.import_module',
+            return_value=StaleModule(),
+        ):
+            self.assertEqual(versioning.get_file_version(), '')
+
+    def test_own_version_module_is_used(self):
+        class OwnModule:
+            __file__ = str(
+                versioning.PROJECT_ROOT / 'config' / '_version.py'
+            )
+            version = '0.1.dev75+g82884e651'
+
+        with patch(
+            'config.versioning.importlib.import_module',
+            return_value=OwnModule(),
+        ):
+            self.assertEqual(
+                versioning.get_file_version(), '0.1.dev75+g82884e651',
+            )
+
+    def test_git_version_reads_current_revision(self):
+        """В рабочей копии версия берётся из git (меняется с каждым коммитом)."""
+        if not (versioning.PROJECT_ROOT / '.git').exists():
+            self.skipTest('каталог не является git-репозиторием')
+        self.assertTrue(versioning.get_git_version())
+
+    def test_settings_version_is_filled(self):
+        self.assertTrue(project_settings.SERVICE_VERSION)
+        self.assertNotEqual(project_settings.SERVICE_VERSION, '')
 
 
 class LoadStatsMessageTests(SimpleTestCase):
