@@ -943,7 +943,7 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
     def test_no_codes_absent_from_reserve_keeps_desync(self):
-        """Без кода и без резерва нельзя утверждать, что УИП зарегистрирован."""
+        """Без даты резерва нельзя утверждать, что УИП зарегистрирован."""
         uip = self._uip('04601751026019260101500320000000')
 
         result = self._resolve(reserved=())
@@ -952,6 +952,34 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertTrue(uip.is_desync)
+
+    def test_no_codes_absent_fresh_reserve_registers(self):
+        """Кода нет, номера нет в резерве, но резерв моложе 30 дней."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_no_codes_absent_exactly_30_days_keeps_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел»."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=30),
+        )
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
 
     def test_burned_reserved_uip_is_not_auto_rere_reserved(self):
@@ -1114,12 +1142,48 @@ class ReconcileDesyncUipsTests(TestCase):
         self.assertTrue(uip.is_reserved)
         self.assertFalse(uip.is_desync)
 
-    def test_absent_number_stays_desync(self):
+    def test_absent_no_code_fresh_reserve_registers(self):
+        """Кода нет, номера нет в резерве, резерв моложе 30 дней → registered."""
         uip = self._uip()
 
         result = self._reconcile(set())
 
-        self.assertEqual(result['confirmed'], 0)
+        self.assertEqual(result['registered'], 1)
+        self.assertEqual(result['remaining'], 0)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_absent_with_code_stays_desync(self):
+        """Код есть — ждём разбора по коду, автоматически не регистрируем."""
+        uip = self._uip()
+        party = ProductionParty.objects.create(
+            uip=uip, production_party='1', external_number_task='task-1',
+        )
+        CISCode.objects.create(
+            production_party=party,
+            product_packaging=self.sku.product.packagings.first(),
+            code='010460175102601921CODE0001',
+            level=PackagingLevelChoices.UNIT,
+            production_status=ProductionCodeStatusChoices.PENDING,
+        )
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
+    def test_absent_exactly_30_days_stays_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел»."""
+        uip = self._uip()
+        uip.reservation_date = timezone.now().date() - timedelta(days=30)
+        uip.save(update_fields=['reservation_date'])
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['registered'], 0)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
@@ -1142,6 +1206,44 @@ class ReconcileDesyncUipsTests(TestCase):
 
         self.assertEqual(result['checked'], 0)
         reserved.assert_not_called()
+
+
+class CheckDesyncUipsCommandTests(TestCase):
+    """Команда массовой проверки desync-УИПов в ЧЗ."""
+
+    def setUp(self):
+        self.sku = _create_sku()
+        self.uip = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+            is_desync=True,
+            reservation_date=timezone.now().date(),
+            production_date=timezone.now().date(),
+        )
+
+    @patch(
+        'app_cz.services.party_service.get_reserved_party_numbers',
+        return_value=set(),
+    )
+    @patch(
+        'app_cz.services.desync_resolution.check_uip_in_cz',
+        return_value={
+            'is_error': False,
+            'result': 'registered',
+            'message': '',
+            'number': '04601751026019260101500320000000',
+            'new_status': PartyStatusChoices.REGISTERED,
+        },
+    )
+    def test_command_checks_desync_uips(self, mock_check, mock_reserved):
+        out = StringIO()
+
+        call_command('check_desync_uips', stdout=out)
+
+        mock_check.assert_called_once()
+        self.assertIn('Проверено: 1', out.getvalue())
+        self.assertIn('зарегистрировано: 1', out.getvalue())
 
 
 class SyncPartiesFormatDetectionTests(TestCase):
@@ -3493,8 +3595,6 @@ class CheckUipCzEndpointTests(TestCase):
     """POST /cz/api/check-uip-cz/ — проверка УИП в рассинхроне."""
 
     def setUp(self):
-        from app_cz import views as views_module
-        self.views_module = views_module
         self.sku = _create_sku()
         self.uip = UIP.objects.create(
             product_sku=self.sku,
@@ -3520,8 +3620,8 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_successful_reserve_restores_local_status(self):
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={
                 'is_error': False, 'message_error': 'ОК',
                 'lst_party_number_info': [{'partyNumber': self.uip.number}],
@@ -3543,8 +3643,8 @@ class CheckUipCzEndpointTests(TestCase):
     def _failed_reserve(self, reserved_numbers):
         """Отказ резерва + код не подтверждён; задаём ответ списка резерва ЧЗ."""
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -3622,18 +3722,18 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(self.uip.is_desync)
 
-    def test_failed_reserve_absent_exactly_30_days_registers(self):
-        """Ровно 30 дней — резерв ещё не сгорел, номер использован."""
+    def test_failed_reserve_absent_exactly_30_days_keeps_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел», не регистрируем."""
         self.uip.reservation_date = timezone.now().date() - timedelta(days=30)
         self.uip.save(update_fields=['reservation_date'])
 
         response = self._failed_reserve(set())
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['result'], 'registered')
+        self.assertEqual(response.json()['result'], 'desync')
         self.uip.refresh_from_db()
-        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
-        self.assertFalse(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertTrue(self.uip.is_desync)
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""
@@ -3676,8 +3776,8 @@ class CheckUipCzEndpointTests(TestCase):
             level=PackagingLevelChoices.UNIT,
         )
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -3706,8 +3806,8 @@ class CheckUipCzEndpointTests(TestCase):
             code='010460175102601921CODE0001',
             level=PackagingLevelChoices.UNIT,
         )
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -4549,7 +4649,7 @@ class AdminBypassesFactoryScopeTests(TestCase):
 
     def test_admin_checks_foreign_uip_in_cz(self):
         with patch(
-            'app_cz.views.reserve_party_numbers_cz',
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={
                 'is_error': False,
                 'message_error': 'ОК',

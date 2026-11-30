@@ -5,7 +5,7 @@ import logging
 import re
 import threading
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from app_helper.access import (
     admin_required, admin_required_json, generate_uip_required_json,
@@ -36,7 +36,6 @@ from app_cz.services.suz_client import get_true_api_auth_key, refresh_suz_dynami
 from app_cz.services.party_service import (
     generate_party_numbers,
     reserve_parties_honest_sign,
-    reserve_party_numbers_cz,
     get_all_reserved_parties,
     close_party_reservation, generate_uip,
     find_or_activate_sku_for_task,
@@ -1011,157 +1010,16 @@ def api_check_uip_cz(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    # Прямое резервирование в ЧЗ (без проверки локальных дубликатов).
-    result = reserve_party_numbers_cz(
-        product_group=product_group,
-        party_numbers=[uip.number],
-    )
+    from app_cz.services.desync_resolution import check_uip_in_cz
 
-    if not result.get('is_error'):
-        # Успех: номер был свободен → возвращаем в резерв.
-        uip.reservation_date = timezone.now().date()
-        uip.is_desync = False
-        uip.description = 'Проверка в ЧЗ: номер зарезервирован повторно (резерв снят)'
-        uip.save(update_fields=[
-            'reservation_date', 'is_desync', 'description', 'updated_at',
-        ])
-
-        uip.change_status(
-            PartyStatusChoices.RESERVED_LOCAL,
-            source='api',
-            note='Проверка в ЧЗ: номер зарезервирован повторно',
-            changed_by=(
-                request.user if request.user.is_authenticated else None
-            ),
-        )
-
-        return Response(
-            {
-                'is_error': False,
-                'message': (
-                    f'УИП {uip.number} зарезервирован повторно — резерв был снят.'
-                ),
-                'result': 'reserved',
-                'number': uip.number,
-                'new_status': PartyStatusChoices.RESERVED_LOCAL,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    # ЧЗ не дал зарезервировать.
-    # 1) Подтверждаем регистрацию по кодам УИП (APPLIED/INTRODUCED в ЧЗ =
-    #    отчёт о нанесении сформирован).
-    from app_cz.services.desync_resolution import (
-        register_desync_uip,
-        resolve_desync_uip,
-        set_desync_uip_reserved,
-    )
-
-    if resolve_desync_uip(
+    result = check_uip_in_cz(
         uip,
         source='api',
-        note='Проверка в ЧЗ: регистрация подтверждена по коду (код нанесён в ЧЗ)',
-    ):
-        return Response(
-            {
-                'is_error': False,
-                'message': f'УИП {uip.number} зарегистрирован (код нанесён в ЧЗ).',
-                'result': 'registered',
-                'number': uip.number,
-                'new_status': uip.status,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    # 2) Код не подтвердил регистрацию — проверяем список резерва ЧЗ:
-    #    номер есть → он зарезервирован; номера нет → смотрим на возраст
-    #    резерва (ниже).
-    from app_cz.services.party_service import get_reserved_party_numbers
-
-    reserved_numbers = get_reserved_party_numbers()
-    if reserved_numbers is None:
-        return Response(
-            {
-                'is_error': False,
-                'message': (
-                    'ЧЗ не дал зарезервировать номер, код регистрацию не '
-                    'подтверждает, и список резерва ЧЗ недоступен — УИП '
-                    'остаётся в рассинхроне.'
-                ),
-                'result': 'desync',
-                'number': uip.number,
-                'new_status': uip.status,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    if uip.number in reserved_numbers:
-        # Номер числится зарезервированным в ЧЗ → приводим статус к reserved_*
-        # (черновик/рассинхрон перестаёт быть черновиком).
-        set_desync_uip_reserved(
-            uip,
-            source='api',
-            note='Проверка в ЧЗ: номер числится зарезервированным в ЧЗ',
-        )
-        return Response(
-            {
-                'is_error': False,
-                'message': f'УИП {uip.number} числится зарезервированным в ЧЗ.',
-                'result': 'reserved',
-                'number': uip.number,
-                'new_status': uip.status,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    # Номера нет в резерве, зарезервировать не удалось. Если резерв не старше
-    # BURN_DAYS, номер ещё не мог «сгореть» — значит, его использовали.
-    from app_cz.services.reserve_monitor import BURN_DAYS
-
-    reserve_age = (
-        timezone.now().date() - uip.reservation_date
-        if uip.reservation_date else None
+        changed_by=(
+            request.user if request.user.is_authenticated else None
+        ),
     )
-    if reserve_age is not None and reserve_age <= timedelta(days=BURN_DAYS):
-        register_desync_uip(
-            uip,
-            source='api',
-            note=(
-                'Проверка в ЧЗ: номера нет в резерве, с резервирования прошло '
-                f'не больше {BURN_DAYS} дней — УИП зарегистрирован'
-            ),
-        )
-        return Response(
-            {
-                'is_error': False,
-                'message': (
-                    f'УИП {uip.number} зарегистрирован: номера нет в резерве '
-                    f'ЧЗ, а с резервирования прошло не больше {BURN_DAYS} дней.'
-                ),
-                'result': 'registered',
-                'number': uip.number,
-                'new_status': uip.status,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    # Номера нет в резерве, зарезервировать не удалось, код регистрацию не
-    # подтверждает, резерв старше BURN_DAYS (или дата неизвестна) → не считаем
-    # зарегистрированным без подтверждения.
-    return Response(
-        {
-            'is_error': False,
-            'message': (
-                f'Номера {uip.number} нет в резерве ЧЗ, зарезервировать его '
-                f'не удалось, код регистрацию не подтверждает — УИП остаётся '
-                f'в рассинхроне.'
-            ),
-            'result': 'desync',
-            'number': uip.number,
-            'new_status': uip.status,
-        },
-        status=status.HTTP_200_OK,
-    )
+    return Response(result, status=status.HTTP_200_OK)
 
 
 # ==========================================
