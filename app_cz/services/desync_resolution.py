@@ -25,7 +25,6 @@
 """
 
 import logging
-from datetime import timedelta
 
 from django.utils import timezone
 
@@ -267,11 +266,15 @@ def _reserve_age_allows_registration(uip: UIP, burn_days: int) -> bool:
 
     Если с резервирования прошло меньше burn_days, номер ещё не мог сгореть:
     его исчезновение из резерва означает регистрацию. Ровно burn_days и
-    больше — уже не «точно не сгорел». Без даты резервирования не гадаем.
+    больше — уже не «точно не сгорел». Если даты резервирования нет, берём
+    created_at: УИП, созданный меньше burn_days назад, точно не сгорел.
     """
-    if not uip.reservation_date:
+    reserve_date = uip.reservation_date or (
+        uip.created_at.date() if uip.created_at else None
+    )
+    if reserve_date is None:
         return False
-    age_days = (timezone.now().date() - uip.reservation_date).days
+    age_days = (timezone.now().date() - reserve_date).days
     return 0 <= age_days < burn_days
 
 
@@ -397,11 +400,7 @@ def check_uip_in_cz(
             'new_status': uip.status,
         }
 
-    reserve_age = (
-        timezone.now().date() - uip.reservation_date
-        if uip.reservation_date else None
-    )
-    if reserve_age is not None and reserve_age < timedelta(days=BURN_DAYS):
+    if _reserve_age_allows_registration(uip, BURN_DAYS):
         register_desync_uip(
             uip,
             source=source,
@@ -451,6 +450,8 @@ def reconcile_desync_uips() -> dict:
         'registered': 0,
         'with_codes': 0,
         'stale': 0,
+        'no_reservation_date': 0,
+        'old_reserve': 0,
         'mismatch': 0,
         'desync_cleared': 0,
         'remaining': 0,
@@ -522,6 +523,10 @@ def reconcile_desync_uips() -> dict:
                 summary['remaining'] += 1
             else:
                 summary['stale'] += 1
+                if not uip.reservation_date:
+                    summary['no_reservation_date'] += 1
+                else:
+                    summary['old_reserve'] += 1
                 summary['remaining'] += 1
             continue
 
@@ -547,7 +552,9 @@ def reconcile_desync_uips() -> dict:
         f'подтверждено в резерве {summary["confirmed"]}, '
         f'зарегистрировано без кодов {summary["registered"]}, '
         f'с кодами (нужен разбор) {summary["with_codes"]}, '
-        f'просрочено/без даты {summary["stale"]}, '
+        f'просрочено/без даты {summary["stale"]} '
+        f'(без даты {summary["no_reservation_date"]}, '
+        f'старше 30 дней {summary["old_reserve"]}), '
         f'обратный рассинхрон {summary["mismatch"]}, '
         f'снят флаг у {summary["desync_cleared"]}, '
         f'осталось {summary["remaining"]}'

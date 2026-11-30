@@ -942,16 +942,30 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertFalse(uip.is_desync)
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
-    def test_no_codes_absent_from_reserve_keeps_desync(self):
-        """Без даты резерва нельзя утверждать, что УИП зарегистрирован."""
+    def test_no_codes_absent_recent_creation_registers(self):
+        """Нет даты резерва, но created_at моложе 30 дней — точно не сгорел."""
         uip = self._uip('04601751026019260101500320000000')
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_no_codes_absent_old_creation_keeps_desync(self):
+        """Нет даты резерва и created_at старше 30 дней — не гадаем."""
+        uip = self._uip('04601751026019260101500320000000')
+        UIP.objects.filter(pk=uip.pk).update(
+            created_at=timezone.now() - timedelta(days=31),
+        )
+        uip.refresh_from_db()
 
         result = self._resolve(reserved=())
 
         self.assertEqual(result['registered'], 0)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
-        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(uip.is_desync)
 
     def test_no_codes_absent_fresh_reserve_registers(self):
@@ -1209,6 +1223,46 @@ class ReconcileDesyncUipsTests(TestCase):
 
         self.assertEqual(result['checked'], 0)
         reserved.assert_not_called()
+
+
+class CleanupExpiredReservedNoDateTests(TestCase):
+    """Удаление reserved_* без даты резерва по created_at."""
+
+    def setUp(self):
+        self.sku = _create_sku()
+
+    def _uip(self, created_at=None):
+        uip = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        if created_at is not None:
+            UIP.objects.filter(pk=uip.pk).update(created_at=created_at)
+            uip.refresh_from_db()
+        return uip
+
+    def test_old_no_reservation_date_deleted(self):
+        from app_scheduler.tasks import cleanup_expired_reserved_uips_task
+
+        uip = self._uip(
+            created_at=timezone.now() - timedelta(days=31),
+        )
+
+        cleanup_expired_reserved_uips_task.func()
+
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.DELETED)
+
+    def test_recent_no_reservation_date_kept(self):
+        from app_scheduler.tasks import cleanup_expired_reserved_uips_task
+
+        uip = self._uip()
+
+        cleanup_expired_reserved_uips_task.func()
+
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
 
 class CheckDesyncUipsCommandTests(TestCase):
@@ -3604,6 +3658,7 @@ class CheckUipCzEndpointTests(TestCase):
             number='04601751026019260101500320000000',
             status=PartyStatusChoices.RESERVED_LOCAL,
             is_desync=True,
+            reservation_date=timezone.now().date() - timedelta(days=31),
         )
         self.url = '/cz/api/check-uip-cz/'
 

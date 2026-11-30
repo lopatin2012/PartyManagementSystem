@@ -8,7 +8,7 @@
 import logging
 from datetime import timedelta
 
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Q
 from django.tasks import task
 from django.utils import timezone
 
@@ -93,7 +93,12 @@ def cleanup_expired_reserved_uips_task() -> dict:
                 PartyStatusChoices.RESERVED_CZ,
                 PartyStatusChoices.RESERVED_LOCAL,
             ],
-            reservation_date__lt=threshold.date(),
+        ).filter(
+            Q(reservation_date__lt=threshold.date())
+            | Q(
+                reservation_date__isnull=True,
+                created_at__date__lt=threshold.date(),
+            )
         ).values_list('id', 'status')
     )
 
