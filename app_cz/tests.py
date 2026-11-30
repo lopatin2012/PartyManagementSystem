@@ -943,7 +943,7 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
     def test_no_codes_absent_from_reserve_keeps_desync(self):
-        """Без кода и без резерва нельзя утверждать, что УИП зарегистрирован."""
+        """Без даты резерва нельзя утверждать, что УИП зарегистрирован."""
         uip = self._uip('04601751026019260101500320000000')
 
         result = self._resolve(reserved=())
@@ -952,6 +952,34 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertTrue(uip.is_desync)
+
+    def test_no_codes_absent_fresh_reserve_registers(self):
+        """Кода нет, номера нет в резерве, но резерв моложе 30 дней."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_no_codes_absent_exactly_30_days_keeps_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел»."""
+        uip = self._uip(
+            '04601751026019260101500320000000',
+            reservation_date=timezone.now().date() - timedelta(days=30),
+        )
+
+        result = self._resolve(reserved=())
+
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
 
     def test_burned_reserved_uip_is_not_auto_rere_reserved(self):
@@ -1114,12 +1142,48 @@ class ReconcileDesyncUipsTests(TestCase):
         self.assertTrue(uip.is_reserved)
         self.assertFalse(uip.is_desync)
 
-    def test_absent_number_stays_desync(self):
+    def test_absent_no_code_fresh_reserve_registers(self):
+        """Кода нет, номера нет в резерве, резерв моложе 30 дней → registered."""
         uip = self._uip()
 
         result = self._reconcile(set())
 
-        self.assertEqual(result['confirmed'], 0)
+        self.assertEqual(result['registered'], 1)
+        self.assertEqual(result['remaining'], 0)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_absent_with_code_stays_desync(self):
+        """Код есть — ждём разбора по коду, автоматически не регистрируем."""
+        uip = self._uip()
+        party = ProductionParty.objects.create(
+            uip=uip, production_party='1', external_number_task='task-1',
+        )
+        CISCode.objects.create(
+            production_party=party,
+            product_packaging=self.sku.product.packagings.first(),
+            code='010460175102601921CODE0001',
+            level=PackagingLevelChoices.UNIT,
+            production_status=ProductionCodeStatusChoices.PENDING,
+        )
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
+    def test_absent_exactly_30_days_stays_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел»."""
+        uip = self._uip()
+        uip.reservation_date = timezone.now().date() - timedelta(days=30)
+        uip.save(update_fields=['reservation_date'])
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['registered'], 0)
         self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
@@ -3658,18 +3722,18 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(self.uip.is_desync)
 
-    def test_failed_reserve_absent_exactly_30_days_registers(self):
-        """Ровно 30 дней — резерв ещё не сгорел, номер использован."""
+    def test_failed_reserve_absent_exactly_30_days_keeps_desync(self):
+        """Ровно 30 дней — уже не «точно не сгорел», не регистрируем."""
         self.uip.reservation_date = timezone.now().date() - timedelta(days=30)
         self.uip.save(update_fields=['reservation_date'])
 
         response = self._failed_reserve(set())
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['result'], 'registered')
+        self.assertEqual(response.json()['result'], 'desync')
         self.uip.refresh_from_db()
-        self.assertEqual(self.uip.status, PartyStatusChoices.REGISTERED)
-        self.assertFalse(self.uip.is_desync)
+        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertTrue(self.uip.is_desync)
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""
