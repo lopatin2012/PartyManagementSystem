@@ -1251,6 +1251,92 @@ class CleanupExpiredReservedNoDateTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
 
+class VerifyDesyncUipsTests(TestCase):
+    """Периодическое перерезервирование УИП в рассинхроне."""
+
+    NUMBER = '04601751026019260101500320000000'
+
+    def setUp(self):
+        self.sku = _create_sku()
+
+    def _uip(self, index=0, reservation_date=None):
+        return UIP.objects.create(
+            product_sku=self.sku,
+            number=f'{self.NUMBER[:-2]}{index:02d}',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+            is_desync=True,
+            reservation_date=reservation_date,
+            production_date=timezone.now().date(),
+        )
+
+    def _verify(self, reserve_result, reserved=(), max_uips=200):
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
+            return_value=reserve_result,
+        ) as reserve, patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value=set(reserved),
+        ), patch(
+            'app_cz.services.code_status.get_cises_statuses',
+            return_value={},
+        ):
+            return desync_resolution.verify_desync_uips(max_uips), reserve
+
+    def test_old_desync_uip_is_rere_reserved(self):
+        old_date = timezone.now().date() - timedelta(days=31)
+        uip = self._uip(reservation_date=old_date)
+
+        result, reserve = self._verify(
+            {'is_error': False, 'lst_party_number_info': []},
+        )
+
+        reserve.assert_called_once()
+        self.assertEqual(result['checked'], 1)
+        self.assertEqual(result['reserved'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertEqual(uip.reservation_date, timezone.now().date())
+        self.assertFalse(uip.is_desync)
+
+    def test_cz_refusal_absent_registers_uip(self):
+        uip = self._uip(
+            reservation_date=timezone.now().date() - timedelta(days=5),
+        )
+
+        result, _reserve = self._verify(
+            {'is_error': True, 'error_kind': 'cz', 'message_error': 'занят'},
+        )
+
+        self.assertEqual(result['registered'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertFalse(uip.is_desync)
+
+    def test_uip_without_reservation_date_skipped(self):
+        self._uip(reservation_date=None)
+
+        result, reserve = self._verify(
+            {'is_error': False, 'lst_party_number_info': []},
+        )
+
+        reserve.assert_not_called()
+        self.assertEqual(result['checked'], 0)
+
+    def test_limit_batch(self):
+        for index in range(3):
+            self._uip(
+                index=index,
+                reservation_date=timezone.now().date() - timedelta(days=5),
+            )
+
+        result, _reserve = self._verify(
+            {'is_error': False, 'lst_party_number_info': []},
+            max_uips=2,
+        )
+
+        self.assertEqual(result['checked'], 2)
+
+
 class CheckDesyncUipsCommandTests(TestCase):
     """Команда массовой проверки desync-УИПов в ЧЗ."""
 

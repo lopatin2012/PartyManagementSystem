@@ -98,6 +98,17 @@ class ScheduleRegistrationTests(SimpleTestCase):
         self.assertEqual(entries['resolve_desync_uips'], timedelta(hours=1))
         self.assertTrue(hasattr(resolve_desync_uips_task, 'enqueue'))
 
+    def test_verify_desync_task_in_schedule(self):
+        from datetime import timedelta
+
+        from app_scheduler.management.commands.run_scheduler import SCHEDULE
+        from app_scheduler.tasks import verify_desync_uips_task
+
+        entries = {name: interval for name, interval, _ in SCHEDULE}
+        self.assertIn('verify_desync_uips', entries)
+        self.assertEqual(entries['verify_desync_uips'], timedelta(minutes=10))
+        self.assertTrue(hasattr(verify_desync_uips_task, 'enqueue'))
+
     def test_system_health_task_in_schedule(self):
         from datetime import timedelta
 

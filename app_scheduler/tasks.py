@@ -567,6 +567,20 @@ def reconcile_desync_uips_task() -> dict:
 
 
 @task(queue_name='default')
+def verify_desync_uips_task() -> dict:
+    """
+    Перерезервирование УИП в рассинхроне (каждые 10 минут, до 200 за прогон).
+
+    Для `reserved_*` с известной датой резерва (включая старше 30 дней)
+    пробует зарезервировать номер в ЧЗ; при отказе и отсутствии номера в
+    резерве считает УИП зарегистрированным. УИП без даты резерва пропускает.
+    """
+    from app_cz.services.desync_resolution import verify_desync_uips
+
+    return verify_desync_uips()
+
+
+@task(queue_name='default')
 def sync_product_activity_task() -> dict:
     """
     Проверка активности продуктов через серверы «Молвест.Маркировка» (раз в сутки).

@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 # Максимум УИП, разбираемых за один прогон (защита от большой очереди).
 MAX_UIPS_PER_RUN = 200
+# Максимум УИП за один прогон перерезервирования.
+VERIFY_BATCH_SIZE = 200
 # Максимум кодов одного УИП, отправляемых в /cises/info за прогон.
 MAX_CODES_PER_UIP = 100
 # Максимум внешних запросов кода у серверов заводов за один прогон
@@ -430,6 +432,91 @@ def check_uip_in_cz(
         'number': uip.number,
         'new_status': uip.status,
     }
+
+
+def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
+    """
+    Периодическое перерезервирование УИП в рассинхроне.
+
+    Берёт `reserved_*` с известной датой резервирования (включая старше
+    30 дней), самые старые — первыми, и для каждого запускает
+    `check_uip_in_cz`: попытка резерва → код → список резерва.
+    УИП без даты резерва не трогаем — это, скорее всего, черновик.
+
+    :param max_uips: максимум УИП за прогон.
+    :return: сводка.
+    """
+    summary = {
+        'is_error': False,
+        'checked': 0,
+        'reserved': 0,
+        'registered': 0,
+        'desync': 0,
+        'errors': 0,
+        'message': '',
+    }
+
+    uips = list(
+        UIP.objects
+        .filter(
+            is_desync=True,
+            status__in=RESERVED_STATUSES,
+            reservation_date__isnull=False,
+        )
+        .select_related('product_sku__product')
+        .order_by('reservation_date', 'created_at')[:max_uips]
+    )
+    if not uips:
+        summary['message'] = 'Нет УИП в рассинхроне для перерезервирования'
+        logger.info(summary['message'])
+        return summary
+
+    from app_cz.services.party_service import get_reserved_party_numbers
+
+    reserved_numbers = get_reserved_party_numbers()
+    if reserved_numbers is None:
+        summary['is_error'] = True
+        summary['message'] = (
+            'Список резерва ЧЗ недоступен — перерезервирование не выполнено'
+        )
+        logger.warning(summary['message'])
+        return summary
+
+    for uip in uips:
+        summary['checked'] += 1
+        try:
+            result = check_uip_in_cz(
+                uip,
+                source='service',
+                reserved_numbers=reserved_numbers,
+            )
+        except Exception:
+            logger.exception(
+                f'Перерезервирование: ошибка проверки УИП {uip.number}'
+            )
+            summary['errors'] += 1
+            summary['is_error'] = True
+            continue
+
+        if result.get('is_error'):
+            summary['errors'] += 1
+            summary['is_error'] = True
+        elif result['result'] == 'reserved':
+            summary['reserved'] += 1
+        elif result['result'] == 'registered':
+            summary['registered'] += 1
+        else:
+            summary['desync'] += 1
+
+    summary['message'] = (
+        f'Перерезервирование УИП: проверено {summary["checked"]}, '
+        f'восстановлено в резерв {summary["reserved"]}, '
+        f'зарегистрировано {summary["registered"]}, '
+        f'осталось в рассинхроне {summary["desync"]}, '
+        f'ошибок {summary["errors"]}'
+    )
+    logger.info(summary['message'])
+    return summary
 
 
 def reconcile_desync_uips() -> dict:
