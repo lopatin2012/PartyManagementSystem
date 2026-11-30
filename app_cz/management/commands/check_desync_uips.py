@@ -25,11 +25,13 @@ class Command(BaseCommand):
         limit = options['limit'] or 0
         queryset = (
             UIP.objects
-            .filter(is_desync=True)
-            .exclude(status__in=[
-                PartyStatusChoices.DRAFT,
-                PartyStatusChoices.DELETED,
-            ])
+            .filter(
+                is_desync=True,
+                status__in=[
+                    PartyStatusChoices.RESERVED_CZ,
+                    PartyStatusChoices.RESERVED_LOCAL,
+                ],
+            )
             .order_by('updated_at')
         )
         total = queryset.count()

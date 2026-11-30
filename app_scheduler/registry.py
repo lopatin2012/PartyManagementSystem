@@ -34,6 +34,7 @@ def get_scheduled_tasks() -> dict:
         sync_national_catalog_task,
         sync_parties_task,
         sync_product_activity_task,
+        verify_desync_uips_task,
     )
 
     return {
@@ -55,6 +56,7 @@ def get_scheduled_tasks() -> dict:
         'reserve_required_drafts': reserve_required_drafts_task,
         'reconcile_desync_uips': reconcile_desync_uips_task,
         'resolve_desync_uips': resolve_desync_uips_task,
+        'verify_desync_uips': verify_desync_uips_task,
         'sync_parties': sync_parties_task,
         'check_system_health': check_system_health_task,
         'sync_product_activity': sync_product_activity_task,
