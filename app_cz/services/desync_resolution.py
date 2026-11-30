@@ -9,10 +9,13 @@
   - если по коду из задания отчёт о нанесении сформирован (код APPLIED /
     INTRODUCED / WITHDRAWN в ЧЗ) — УИП переводится в `registered`; дальше
     работает обычная статусная лестница (`closed` → `archived`);
-  - если кода нет или он не использован, регистрация **не подтверждается**:
-    УИП остаётся в рассинхроне до ручного разбора. Сгоревший резерв
-    автоматически не перерезервируется — только по запросу задания или
-    вручную.
+  - если коды есть, но ни один не нанесён, а резерв не старше `BURN_DAYS`
+    (30) дней — номер ещё не мог сгореть, значит его использовали →
+    `registered` (как в ручной проверке «Проверить в ЧЗ»);
+  - если кодов нет или резерв старше `BURN_DAYS`, регистрация
+    **не подтверждается**: УИП остаётся в рассинхроне до ручного разбора.
+    Сгоревший резерв автоматически не перерезервируется — только по запросу
+    задания или вручную.
 * `registered` / `closed` / `archived`, которые всё ещё числятся в резерве ЧЗ:
   статус не меняется, снимается только флаг `is_desync`.
 
@@ -25,6 +28,8 @@
 """
 
 import logging
+
+from django.utils import timezone
 
 from app_cz.models import CISCode, CISCodesStatusChoices, ProductionCodeStatusChoices
 from app_uip.models import UIP, PartyStatusChoices, ProductionParty
@@ -77,12 +82,16 @@ RESERVED_NOTE = (
 
 def _local_codes(uip: UIP) -> list:
     """
-    До MAX_CODES_PER_UIP локальных кодов УИП.
+    До MAX_CODES_PER_UIP кодов УИП для проверки в ЧЗ.
 
-    Сначала берём коды, которые завод пометил как нанесённые (APPLIED):
-    у больших партий первые по id коды часто ещё «напечатаны», и проверка
-    ЧЗ только по ним не подтверждает регистрацию.
+    Первым идёт `registration_code` — код, которым уже отправляли отчёт
+    (он может быть из общего резерва и отсутствовать среди CISCode УИП).
+    Затем — коды, которые завод пометил как нанесённые (APPLIED): у больших
+    партий первые по id коды часто ещё «напечатаны», и проверка ЧЗ только
+    по ним не подтверждает регистрацию.
     """
+    priority = [uip.registration_code] if uip.registration_code else []
+
     applied = list(
         CISCode.objects
         .filter(
@@ -93,14 +102,15 @@ def _local_codes(uip: UIP) -> list:
         .values_list('code', flat=True)[:MAX_CODES_PER_UIP]
     )
     if applied:
-        return applied
+        return list(dict.fromkeys(priority + applied))[:MAX_CODES_PER_UIP]
 
-    return list(
+    local = list(
         CISCode.objects
         .filter(production_party__uip=uip)
         .order_by('id')
         .values_list('code', flat=True)[:MAX_CODES_PER_UIP]
     )
+    return list(dict.fromkeys(priority + local))[:MAX_CODES_PER_UIP]
 
 
 def _fetch_external_code(uip: UIP) -> str:
@@ -247,6 +257,20 @@ def _set_reserved(uip: UIP, source: str, note: str) -> tuple:
     return status_changed, _clear_desync(uip)
 
 
+def _reserve_age_allows_registration(uip: UIP, burn_days: int) -> bool:
+    """
+    Мог ли номер быть использован, а не сгореть.
+
+    Если с резервирования прошло не более burn_days, номер ещё не мог
+    сгореть — его отсутствие в резерве означает регистрацию. Без даты
+    резервирования не гадаем.
+    """
+    if not uip.reservation_date:
+        return False
+    age_days = (timezone.now().date() - uip.reservation_date).days
+    return 0 <= age_days <= burn_days
+
+
 def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PER_RUN) -> dict:
     """
     Разбирает УИП в рассинхроне (`is_desync=True`) по кодам из внешних заданий.
@@ -283,16 +307,25 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
     codes_by_uip = _collect_codes(uips, fetch_external)
     applied = _applied_codes(codes_by_uip, uip_by_id)
 
-    # Для УИП без кодов статус определяем по списку резерва ЧЗ (как кнопка
-    # «Проверить в ЧЗ»): номер в резерве → зарезервирован, номера нет →
-    # регистрация уже состоялась. Список запрашиваем только при необходимости.
+    # Для УИП, регистрация которых не подтверждена нанесённым кодом, статус
+    # определяем по списку резерва ЧЗ (как кнопка «Проверить в ЧЗ»):
+    # номер в резерве → зарезервирован; номера нет, а резерв не старше
+    # BURN_DAYS → номер использован. Список запрашиваем только при необходимости.
     needs_reserve_fallback = any(
-        not codes_by_uip.get(uip.id) for uip in uips
+        uip.status not in REGISTERED_STATUSES
+        and not (
+            codes_by_uip.get(uip.id)
+            and any(code in applied for code in codes_by_uip[uip.id])
+        )
+        for uip in uips
     )
     reserved_numbers = None
+    burn_days = None
     if needs_reserve_fallback:
         from app_cz.services.party_service import get_reserved_party_numbers
+        from app_cz.services.reserve_monitor import BURN_DAYS
 
+        burn_days = BURN_DAYS
         reserved_numbers = get_reserved_party_numbers()
 
     for uip in uips:
@@ -306,12 +339,6 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
                     uip, source='sync', note=REGISTERED_NOTE,
                 )
                 summary['registered'] += int(status_changed)
-            elif codes:
-                # Коды есть, но ни один не использован — оставляем на ручной
-                # разбор. Регистрацию по одному факту отсутствия в резерве
-                # не подтверждаем.
-                summary['remaining'] += 1
-                continue
             elif uip.status in REGISTERED_STATUSES:
                 # УИП уже зарегистрирован/закрыт/в архиве: код не нужен,
                 # снимаем только флаг рассинхрона.
@@ -321,7 +348,7 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
                     summary['remaining'] += 1
                 continue
             elif reserved_numbers is None:
-                # Нет кодов и список резерва ЧЗ недоступен — оставляем.
+                # Список резерва ЧЗ недоступен — оставляем.
                 summary['remaining'] += 1
                 continue
             elif uip.number in reserved_numbers:
@@ -330,10 +357,25 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
                     uip, source='sync', note=RESERVED_NOTE,
                 )
                 summary['reserved'] += int(status_changed)
+            elif (
+                codes
+                and _reserve_age_allows_registration(uip, burn_days)
+            ):
+                # Коды есть, но ни один не нанесён; номера нет в резерве,
+                # а резерв не старше BURN_DAYS — номер не мог сгореть,
+                # значит его использовали (как в ручной «Проверить в ЧЗ»).
+                status_changed, desync_cleared = _register_by_code(
+                    uip,
+                    source='sync',
+                    note=(
+                        'Разбор рассинхрона: номера нет в резерве ЧЗ, резерв '
+                        f'не старше {burn_days} дней — УИП зарегистрирован'
+                    ),
+                )
+                summary['registered'] += int(status_changed)
             else:
-                # Номера нет в резерве, код не использован: недостаточно
-                # данных, чтобы считать УИП зарегистрированным. Перерезерв
-                # здесь не делаем — только по запросу задания или вручную.
+                # Без кодов или резерв старше BURN_DAYS: недостаточно данных,
+                # чтобы считать УИП зарегистрированным.
                 summary['remaining'] += 1
                 continue
 

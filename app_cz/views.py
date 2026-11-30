@@ -1114,7 +1114,7 @@ def api_check_uip_cz(request):
             status=status.HTTP_200_OK,
         )
 
-    # Номера нет в резерве, зарезервировать не удалось. Если резерв моложе
+    # Номера нет в резерве, зарезервировать не удалось. Если резерв не старше
     # BURN_DAYS, номер ещё не мог «сгореть» — значит, его использовали.
     from app_cz.services.reserve_monitor import BURN_DAYS
 
@@ -1122,13 +1122,13 @@ def api_check_uip_cz(request):
         timezone.now().date() - uip.reservation_date
         if uip.reservation_date else None
     )
-    if reserve_age is not None and reserve_age < timedelta(days=BURN_DAYS):
+    if reserve_age is not None and reserve_age <= timedelta(days=BURN_DAYS):
         register_desync_uip(
             uip,
             source='api',
             note=(
                 'Проверка в ЧЗ: номера нет в резерве, с резервирования прошло '
-                f'меньше {BURN_DAYS} дней — УИП зарегистрирован'
+                f'не больше {BURN_DAYS} дней — УИП зарегистрирован'
             ),
         )
         return Response(
@@ -1136,7 +1136,7 @@ def api_check_uip_cz(request):
                 'is_error': False,
                 'message': (
                     f'УИП {uip.number} зарегистрирован: номера нет в резерве '
-                    f'ЧЗ, а с резервирования прошло меньше {BURN_DAYS} дней.'
+                    f'ЧЗ, а с резервирования прошло не больше {BURN_DAYS} дней.'
                 ),
                 'result': 'registered',
                 'number': uip.number,

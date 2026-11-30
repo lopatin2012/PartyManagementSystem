@@ -11,6 +11,9 @@
 - общий лимит True API — не более 50 запросов в секунду от участника оборота;
 - СУЗ-Облако — не более 100 запросов в секунду на пару «IP и omsId».
 
+Для массовых операций СУЗ/True API (отчёты о нанесении, список резерва)
+держим более консервативные 10 запросов в секунду — см. `wait_suz_request`.
+
 Ограничитель потокобезопасен и равномерно «размазывает» запросы (min interval =
 window / limit), чтобы не было резких всплесков и долгих пауз после первого
 порыва (это «замораживало» прогресс синхронизации). Блокировка на время
@@ -76,6 +79,9 @@ NK_PRODUCT_LIMIT = (10, 300)
 NK_OTHER_LIMIT = (10, 1)
 # Общий лимит True API — 50 запросов в секунду от участника оборота.
 TRUE_API_GLOBAL_LIMIT = (50, 1)
+# Консервативный лимит для массовых запросов СУЗ/True API (ЧЗ рекомендует
+# не более 100 в секунду, берём 10 с запасом).
+SUZ_REQUEST_LIMIT = (10, 1)
 
 
 def wait_nk_endpoint(endpoint: str, on_wait: Optional[Callable[[float], None]] = None):
@@ -90,6 +96,24 @@ def wait_nk_endpoint(endpoint: str, on_wait: Optional[Callable[[float], None]] =
 
     # Ожидание лимита — часть реальной нагрузки: видно в /monitoring/
     # отдельным сервисом cz_rate_limit.
+    waited_ms = (time.perf_counter() - started) * 1000
+    if waited_ms >= 1:
+        from app_helper import metrics
+
+        metrics.record_external_call(
+            service='cz_rate_limit',
+            method='WAIT',
+            outcome='ok',
+            duration_ms=waited_ms,
+            endpoint=endpoint,
+        )
+
+
+def wait_suz_request(endpoint: str, on_wait: Optional[Callable[[float], None]] = None):
+    """Ожидает разрешения на запрос к СУЗ/True API (не более 10 в секунду)."""
+    started = time.perf_counter()
+    true_api_limiter.wait('suz:global', *SUZ_REQUEST_LIMIT, on_wait=on_wait)
+
     waited_ms = (time.perf_counter() - started) * 1000
     if waited_ms >= 1:
         from app_helper import metrics

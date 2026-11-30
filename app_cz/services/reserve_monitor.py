@@ -57,6 +57,10 @@ REGISTER_BATCH_SIZE = 100
 # Максимальное количество УИП за один запуск снятия с резерва.
 # Аварийная ситуация (>95%): освобождаем резерв крупными партиями.
 RELEASE_BATCH_SIZE = 1000
+# Подтверждаем снятие с резерва чанками: при падении worker'а между
+# отправкой отчётов и фиксацией статусов незавершёнными останутся не более
+# CONFIRM_CHUNK_SIZE УИП (а не весь пакет до 1000).
+RELEASE_CONFIRM_CHUNK_SIZE = 50
 
 # Статусы, которые считаются «в резерве».
 RESERVED_STATUSES = [
@@ -95,21 +99,6 @@ def _burn_warn_threshold_date():
 def _burn_window_start_date():
     """Дата резервирования, раньше которой УИП уже сгорел."""
     return timezone.now().date() - timedelta(days=BURN_DAYS)
-
-
-# Порог срока годности (дней, включительно), для которого при снятии с резерва
-# при переполнении (>95%) код берётся из общего резерва завода (по GTIN),
-# а не из задания.
-SHORT_SHELF_CODE_DAYS = 40
-
-
-def _is_short_shelf_life(uip: UIP) -> bool:
-    """Срок годности продукта УИП не больше SHORT_SHELF_CODE_DAYS."""
-    sku = getattr(uip, 'product_sku', None)
-    product = getattr(sku, 'product', None)
-    if product is None or product.shelf_life_in_days is None:
-        return False
-    return product.shelf_life_in_days <= SHORT_SHELF_CODE_DAYS
 
 
 def _uip_effective_reservation_date(uip: UIP):
@@ -267,7 +256,13 @@ def _get_expiration_date(uip: UIP):
     return party.expiration_datetime.date().isoformat()
 
 
-def _confirm_reserve_release(uip: UIP) -> tuple[bool, str]:
+_UNSET = object()
+
+
+def _confirm_reserve_release(
+        uip: UIP,
+        reserved=_UNSET,
+) -> tuple[bool, str]:
     """
     Подтверждает, что номер УИП ушёл из списка резерва ЧЗ.
 
@@ -275,11 +270,14 @@ def _confirm_reserve_release(uip: UIP) -> tuple[bool, str]:
     в пределах BURN_DAYS (30) дней с даты резервирования. Если номер ещё в
     резерве — регистрация не подтверждена; если ушёл позже 30 дней — УИП сгорел.
 
+    :param reserved: заранее полученный список номеров (для массовых операций —
+        один запрос на пакет). Если не передан, список запрашивается из ЧЗ.
     :return: (confirmed, reason).
     """
-    from app_cz.services.party_service import get_reserved_party_numbers
+    if reserved is _UNSET:
+        from app_cz.services.party_service import get_reserved_party_numbers
 
-    reserved = get_reserved_party_numbers()
+        reserved = get_reserved_party_numbers()
     if reserved is None:
         return False, (
             'Список резерва ЧЗ недоступен — регистрация не подтверждена'
@@ -298,31 +296,22 @@ def _confirm_reserve_release(uip: UIP) -> tuple[bool, str]:
     return True, 'Номер ушёл из резерва ЧЗ'
 
 
-def register_uip(
-        uip: UIP,
-        source: str = 'auto',
-        note: str = None,
-        prefer_general_reserve: bool = False,
-) -> dict:
+def _send_registration_report(uip: UIP) -> dict:
     """
-    Регистрирует УИП через отчёт о нанесении (УИП → REGISTERED).
+    Подбирает один код и даты и отправляет отчёт о нанесении по УИП.
 
-    Код для отчёта:
-    1. при `prefer_general_reserve` — сразу код из общего резерва завода
-       (по GTIN); используется при аварийном снятии с резерва продукции
-       со сроком годности не более 40 дней;
-    2. иначе один код из задания внешнего сервиса (get_any_code_for_task);
-    3. если задания/кода нет — DataMatrix из заданий УИП, не в статусе «нанесён»;
-    4. если кодов нет вовсе — код по GTIN у внешнего сервиса.
+    Приоритет кода (1 код = 1 УИП):
+    1. код из задания самого УИП (локальные CISCode, ещё не нанесённые);
+    2. только если локального кода нет — код из задания у сервера завода
+       (get_any_code_for_task, принадлежит этому УИП);
+    3. только если нет и его — код из общего резерва завода по GTIN
+       (последний резерв, может не принадлежать этому УИП).
 
-    В отчёт передаётся дата производства УИП (как дата маркировки), а вместо
-    срока годности — срок годности задания, если он есть, иначе дата
-    производства УИП. Если дата производства неизвестна — УИП не регистрируется.
-
-    После успешного отчёта локальные коды помечаются как нанесённые,
-    УИП переводится в статус REGISTERED.
+    Возвращает {'ok': bool, 'reason': str, 'codes': list, 'external_code': bool}.
+    Статус УИП не меняет: подтверждение снятия с резерва и финализацию
+    выполняет вызывающий код.
     """
-    # 1. Задание УИП (для кода и срока годности).
+    # 1. Задание УИП (для срока годности и внешнего кода).
     party = (
         ProductionParty.objects
         .filter(uip=uip)
@@ -330,49 +319,38 @@ def register_uip(
         .first()
     )
 
-    # 2. Коды для отчёта.
-    codes = []
-
     external_code = None
 
-    # 2a. Аварийное снятие с резерва (>95%) для короткоживущей продукции:
-    #     код берём из общего резерва завода (по GTIN), а не из задания.
-    if prefer_general_reserve:
-        external_code = _fetch_code_by_gtin(uip)
-        if external_code:
-            codes = [external_code]
+    # 2. Код из задания самого УИП (не нанесённый).
+    code = (
+        CISCode.objects
+        .filter(production_party__uip=uip)
+        .exclude(production_status=ProductionCodeStatusChoices.APPLIED)
+        .order_by('id')
+        .values_list('code', flat=True)
+        .first()
+    )
 
-    # 2b. Пробуем получить один код из задания внешнего сервиса.
-    if not codes and party and party.external_number_task:
+    # 3. Локальных кодов нет — берём код из задания у сервера завода.
+    if not code and party and party.external_number_task:
         external_code = _fetch_code_for_task(uip, party.external_number_task)
-        if external_code:
-            codes = [external_code]
+        code = external_code
 
-    if not codes:
-        # 2c. Коды DataMatrix из локальных заданий УИП (не нанесённые).
-        codes = list(
-            CISCode.objects.filter(
-                production_party__uip=uip,
-            )
-            .exclude(production_status=ProductionCodeStatusChoices.APPLIED)
-            .values_list('code', flat=True)[:1000]
-        )
-
-    # 2d. Если кодов нет вовсе — код по GTIN.
-    if not codes:
+    # 4. Последний резерв — код из общего резерва завода по GTIN.
+    if not code:
         external_code = _fetch_code_by_gtin(uip)
-        if external_code:
-            codes = [external_code]
+        code = external_code
 
-    if not codes:
+    if not code:
         return {
-            'registered': False,
-            'number': uip.number,
+            'ok': False,
             'reason': (
                 'Нет кодов для отчёта о нанесении '
-                '(нет задания и не получен код по GTIN)'
+                '(нет локального кода, задания и кода по GTIN)'
             ),
         }
+
+    codes = [code]
 
     # 3. Дата производства УИП и срок годности задания.
     # Отчёт о нанесении нельзя подать будущей датой, поэтому дату маркировки
@@ -392,8 +370,7 @@ def register_uip(
         exp_date = marking_date
     if not exp_date:
         return {
-            'registered': False,
-            'number': uip.number,
+            'ok': False,
             'reason': 'Не указана дата производства — отчёт о нанесении невозможен',
         }
 
@@ -409,34 +386,37 @@ def register_uip(
     except Exception as e:
         logger.exception(f'УИП {uip.number}: ошибка отправки отчёта о нанесении')
         return {
-            'registered': False,
-            'number': uip.number,
+            'ok': False,
             'reason': f'Ошибка отправки отчёта: {str(e)}',
         }
 
     if result.get('has_error'):
         return {
-            'registered': False,
-            'number': uip.number,
+            'ok': False,
             'reason': result.get('message', 'Ошибка отчёта о нанесении'),
         }
 
-    # 5. Подтверждаем снятие с резерва: отчёт мог пройти с кодом, не
-    #    относящимся к этой партии, и тогда номер остаётся зарезервированным.
-    #    Регистрируем только если номер ушёл из резерва ЧЗ.
-    confirmed, reason = _confirm_reserve_release(uip)
-    if not confirmed:
-        logger.warning(
-            f'УИП {uip.number}: отчёт отправлен, но регистрация не '
-            f'подтверждена — {reason}'
-        )
-        return {
-            'registered': False,
-            'number': uip.number,
-            'reason': reason,
-        }
+    # Запоминаем код, которым отправлен отчёт: для общего резерва его нет
+    # среди CISCode УИП, и без этого /cises/info не сможет подтвердить
+    # регистрацию, если ответ ЧЗ о снятии с резерва ещё не успел обновиться.
+    if codes:
+        uip.registration_code = codes[0]
+        uip.save(update_fields=['registration_code', 'updated_at'])
 
-    # 6. Успех: помечаем локальные коды как нанесённые, статус УИП → REGISTERED.
+    return {
+        'ok': True,
+        'codes': codes,
+        'external_code': bool(external_code),
+    }
+
+
+def _finalize_registration(
+        uip: UIP,
+        codes: list,
+        source: str,
+        note: str = None,
+):
+    """Помечает коды нанесёнными и переводит УИП в статус REGISTERED."""
     with transaction.atomic():
         CISCode.objects.filter(
             production_party__uip=uip,
@@ -453,11 +433,56 @@ def register_uip(
             note=note or 'УИП зарегистрирован (отчёт о нанесении отправлен)',
         )
 
+
+def register_uip(
+        uip: UIP,
+        source: str = 'auto',
+        note: str = None,
+) -> dict:
+    """
+    Регистрирует УИП через отчёт о нанесении (УИП → REGISTERED).
+
+    Код для отчёта (1 код = 1 УИП): локальный код задания УИП, иначе код
+    задания у сервера завода, иначе код общего резерва по GTIN.
+
+    В отчёт передаётся дата производства УИП (как дата маркировки), а вместо
+    срока годности — срок годности задания, если он есть, иначе дата
+    производства УИП. Если нет ни даты производства, ни срока годности —
+    УИП не регистрируется.
+
+    После успешного отчёта локальные коды помечаются как нанесённые,
+    УИП переводится в статус REGISTERED.
+    """
+    prepared = _send_registration_report(uip)
+    if not prepared['ok']:
+        return {
+            'registered': False,
+            'number': uip.number,
+            'reason': prepared['reason'],
+        }
+
+    # Подтверждаем снятие с резерва: отчёт мог пройти с кодом, не
+    # относящимся к этой партии, и тогда номер остаётся зарезервированным.
+    # Регистрируем только если номер ушёл из резерва ЧЗ.
+    confirmed, reason = _confirm_reserve_release(uip)
+    if not confirmed:
+        logger.warning(
+            f'УИП {uip.number}: отчёт отправлен, но регистрация не '
+            f'подтверждена — {reason}'
+        )
+        return {
+            'registered': False,
+            'number': uip.number,
+            'reason': reason,
+        }
+
+    _finalize_registration(uip, prepared['codes'], source, note)
+
     return {
         'registered': True,
         'number': uip.number,
-        'codes_count': len(codes),
-        'external_code': bool(external_code),
+        'codes_count': len(prepared['codes']),
+        'external_code': prepared['external_code'],
     }
 
 
@@ -465,16 +490,13 @@ def _release_uip(uip: UIP) -> dict:
     """
     Снимает один УИП с резерва через отчёт о нанесении (регистрация УИП).
 
-    Требует срок годности из производственной партии УИП. Если у УИП нет
-    производственной партии со сроком годности — УИП не регистрируется
-    (пропускается).
+    Нужна дата производства УИП или срок годности производственной партии.
+    Если обеих нет — УИП не регистрируется (пропускается).
 
-    Коды для отчёта:
-    - для продукции со сроком годности не более 40 дней (аварийное снятие
-      при переполнении резерва >95%) — из общего резерва завода по GTIN;
-    - иначе один код из задания внешнего сервиса (get_any_code_for_task);
-    - иначе DataMatrix из заданий УИП, не в статусе «нанесён»;
-    - иначе код по GTIN у внешнего сервиса.
+    Коды для отчёта (1 код = 1 УИП):
+    - сначала код из задания самого УИП (локальные CISCode, ещё не нанесённые);
+    - если его нет — код из задания у сервера завода (get_any_code_for_task);
+    - если нет и его — код из общего резерва завода по GTIN (последний резерв).
 
     После успешного отчёта локальные коды помечаются как нанесённые,
     УИП переводится в статус REGISTERED.
@@ -483,7 +505,6 @@ def _release_uip(uip: UIP) -> dict:
         uip,
         source='auto',
         note='Снят с резерва автоматически (переполнение резерва УИП)',
-        prefer_general_reserve=_is_short_shelf_life(uip),
     )
 
     return {
@@ -547,10 +568,48 @@ def register_eligible_reserved_uips(max_uips: int = REGISTER_BATCH_SIZE) -> dict
     return summary
 
 
+def _confirm_pending_releases(pending: list, summary: dict):
+    """
+    Подтверждает и финализирует чанк отправленных отчётов.
+
+    Список резерва запрашивается один раз на чанк, а не после каждого УИП.
+    """
+    if not pending:
+        return
+
+    from app_cz.services.party_service import get_reserved_party_numbers
+
+    reserved = get_reserved_party_numbers()
+    for uip, prepared in pending:
+        confirmed, reason = _confirm_reserve_release(uip, reserved=reserved)
+        if not confirmed:
+            logger.warning(
+                f'УИП {uip.number}: отчёт отправлен, но регистрация не '
+                f'подтверждена — {reason}'
+            )
+            summary['failed'] += 1
+            summary['errors'].append(f'{uip.number}: {reason}')
+            continue
+
+        _finalize_registration(
+            uip,
+            prepared['codes'],
+            source='auto',
+            note='Снят с резерва автоматически (переполнение резерва УИП)',
+        )
+        summary['released'] += 1
+        summary['released_uips'].append(uip.number)
+
+
 def release_obsolete_reserved_uips(max_uips: int = RELEASE_BATCH_SIZE) -> dict:
     """
     Снимает с резерва устаревшие УИП — зарезервированные, до сгорания которых
     осталось не более RELEASE_BEFORE_BURN_DAYS дней. Самые старые — первыми.
+
+    Отчёты отправляются последовательно с общим ограничением 10 запросов/с
+    (wait_suz_request). Список резерва запрашивается один раз на чанк из
+    RELEASE_CONFIRM_CHUNK_SIZE УИП: при падении worker'а незафиксированными
+    останутся не более 50 УИП, а не весь пакет до 1000.
 
     :param max_uips: Максимальное количество УИП за один запуск.
     :return: Сводка по снятию.
@@ -574,15 +633,22 @@ def release_obsolete_reserved_uips(max_uips: int = RELEASE_BATCH_SIZE) -> dict:
         'errors': [],
     }
 
+    pending = []
+
+    # Сначала отправляем отчёты (по одному запросу в ЧЗ на УИП).
     for uip in uips:
         summary['total'] += 1
-        res = _release_uip(uip)
-        if res['released']:
-            summary['released'] += 1
-            summary['released_uips'].append(res['number'])
-        else:
+        prepared = _send_registration_report(uip)
+        if not prepared['ok']:
             summary['failed'] += 1
-            summary['errors'].append(f"{res['number']}: {res['reason']}")
+            summary['errors'].append(f"{uip.number}: {prepared['reason']}")
+            continue
+        pending.append((uip, prepared))
+        if len(pending) >= RELEASE_CONFIRM_CHUNK_SIZE:
+            _confirm_pending_releases(pending, summary)
+            pending = []
+
+    _confirm_pending_releases(pending, summary)
 
     summary['message'] = (
         f'Снято с резерва: {summary["released"]}, '

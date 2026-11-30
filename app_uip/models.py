@@ -102,6 +102,17 @@ class UIP(UUIDModel):
         help_text='Сумма по всем производственным партиям'
     )
 
+    # Код, которым был отправлен отчёт о нанесении. Может быть кодом из
+    # общего резерва завода и отсутствовать среди CISCode УИП — храним его,
+    # чтобы подтвердить регистрацию через /cises/info.
+    registration_code = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        verbose_name='Код отчёта о нанесении',
+        help_text='DataMatrix, которым зарегистрирован УИП (в т.ч. из общего резерва)',
+    )
+
     # Прочее.
     description = models.TextField(
         null=True,

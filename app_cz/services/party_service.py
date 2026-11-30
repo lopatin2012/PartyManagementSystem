@@ -20,6 +20,7 @@ from app_cz.suz_config import SUZ
 from app_cz.enums import TypeProduct, SHORT_SHELF_LIFE_RESERVE_FROM
 from app_cz.services.suz_client import get_true_api_session_token
 from app_cz.services.code_client import send_application_report
+from app_cz.services.rate_limit import wait_suz_request
 
 from app_factory.models import (
     ProductSKU, Product, PackagingLevelChoices, TypeFormationUIP,
@@ -964,6 +965,7 @@ def get_all_reserved_parties() -> dict:
 
     try:
         logger.info("Запрос списка зарезервированных партий из ЧЗ.")
+        wait_suz_request('/api/v3/true-api/party-numbers/list')
         response = external_http.get(
             'cz',
             SUZ.get_all_reserved_party,
@@ -1468,6 +1470,12 @@ def _collect_uip_codes(uips: list) -> dict:
         )
         for uip_id, code in fallback_rows:
             codes_by_uip.setdefault(str(uip_id), code)
+
+    # Код, которым уже отправляли отчёт (в т.ч. из общего резерва), имеет
+    # приоритет: именно его статус в ЧЗ подтверждает регистрацию.
+    for uip in uips:
+        if uip.registration_code:
+            codes_by_uip[str(uip.id)] = uip.registration_code
     return codes_by_uip
 
 

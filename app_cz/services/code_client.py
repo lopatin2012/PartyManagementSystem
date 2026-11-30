@@ -13,6 +13,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from app_cz.models import SUZAccount
 from app_cz.suz_config import SUZ
 from app_cz.enums import TypeProduct, UsedInProduction
+from app_cz.services.rate_limit import wait_suz_request
 from app_helper.sign_helper import unpinned_signed_data
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,7 @@ def send_application_report(
                 f"Отправка отчёта о нанесении (чанк {idx + 1}/{len(report_list)}, кодов: {len(sntins)})"
             )
 
+            wait_suz_request('/api/v3/utilisation')
             response = external_http.post(
                 'cz',
                 url=url,
