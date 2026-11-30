@@ -853,8 +853,8 @@ class ResolveDesyncUipsTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(uip.is_desync)
 
-    def test_pending_code_absent_fresh_reserve_registers(self):
-        """Код не нанесён, но номера нет в резерве, а резерв свежий."""
+    def test_pending_code_absent_from_reserve_keeps_desync(self):
+        """Код не нанесён и номера нет в резерве — без доказательств не регистрируем."""
         uip = self._uip(
             '04601751026019260101500320000000',
             reservation_date=timezone.now().date() - timedelta(days=5),
@@ -865,10 +865,11 @@ class ResolveDesyncUipsTests(TestCase):
             {'010460175102601921CODE0001': 'EMITTED'}, reserved=(),
         )
 
-        self.assertEqual(result['registered'], 1)
+        self.assertEqual(result['registered'], 0)
+        self.assertEqual(result['remaining'], 1)
         uip.refresh_from_db()
-        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
-        self.assertFalse(uip.is_desync)
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
+        self.assertTrue(uip.is_desync)
 
     def test_pending_code_in_reserve_clears_desync(self):
         """Код не нанесён, но номер всё ещё в резерве ЧЗ — это норма."""
@@ -1073,6 +1074,74 @@ class ResolveDesyncUipsTests(TestCase):
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.DELETED)
         self.assertTrue(uip.is_desync)
+
+
+class ReconcileDesyncUipsTests(TestCase):
+    """Быстрая сверка desync-УИПов со списком резерва ЧЗ."""
+
+    NUMBER = '04601751026019260101500320000000'
+
+    def setUp(self):
+        self.sku = _create_sku()
+
+    def _uip(self, status=PartyStatusChoices.RESERVED_LOCAL):
+        return UIP.objects.create(
+            product_sku=self.sku,
+            number=self.NUMBER,
+            status=status,
+            is_desync=True,
+            reservation_date=timezone.now().date(),
+            production_date=timezone.now().date(),
+        )
+
+    def _reconcile(self, reserved):
+        with patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+            return_value=reserved,
+        ):
+            return desync_resolution.reconcile_desync_uips()
+
+    def test_reserved_number_in_cz_clears_desync(self):
+        uip = self._uip()
+
+        result = self._reconcile({self.NUMBER})
+
+        self.assertEqual(result['checked'], 1)
+        self.assertEqual(result['confirmed'], 1)
+        self.assertEqual(result['desync_cleared'], 1)
+        self.assertEqual(result['remaining'], 0)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_reserved)
+        self.assertFalse(uip.is_desync)
+
+    def test_absent_number_stays_desync(self):
+        uip = self._uip()
+
+        result = self._reconcile(set())
+
+        self.assertEqual(result['confirmed'], 0)
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
+    def test_registered_in_reserve_stays_desync(self):
+        uip = self._uip(status=PartyStatusChoices.REGISTERED)
+
+        result = self._reconcile({self.NUMBER})
+
+        self.assertEqual(result['remaining'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.REGISTERED)
+        self.assertTrue(uip.is_desync)
+
+    def test_no_desync_skips_cz_request(self):
+        with patch(
+            'app_cz.services.party_service.get_reserved_party_numbers',
+        ) as reserved:
+            result = desync_resolution.reconcile_desync_uips()
+
+        self.assertEqual(result['checked'], 0)
+        reserved.assert_not_called()
 
 
 class SyncPartiesFormatDetectionTests(TestCase):

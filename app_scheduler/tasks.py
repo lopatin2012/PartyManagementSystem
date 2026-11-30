@@ -548,6 +548,20 @@ def resolve_desync_uips_task() -> dict:
 
 
 @task(queue_name='default')
+def reconcile_desync_uips_task() -> dict:
+    """
+    Быстрая сверка УИП в рассинхроне со списком резерва ЧЗ (каждые 10 минут).
+
+    Один запрос списка резерва. Если номер есть в резерве, а локально
+    `reserved_*` — статус приводится к резервному и флаг снимается.
+    Остальные УИП остаются для разбора по кодам (`resolve_desync_uips`).
+    """
+    from app_cz.services.desync_resolution import reconcile_desync_uips
+
+    return reconcile_desync_uips()
+
+
+@task(queue_name='default')
 def sync_product_activity_task() -> dict:
     """
     Проверка активности продуктов через серверы «Молвест.Маркировка» (раз в сутки).
