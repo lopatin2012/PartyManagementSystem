@@ -906,6 +906,7 @@ def reserve_party_numbers_cz(
     json_dumps_data = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
 
     try:
+        wait_suz_request('/api/v3/true-api/party-numbers/reserve')
         response = external_http.post(
             'cz',
             SUZ.reservation_party,

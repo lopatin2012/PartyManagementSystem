@@ -1144,6 +1144,44 @@ class ReconcileDesyncUipsTests(TestCase):
         reserved.assert_not_called()
 
 
+class CheckDesyncUipsCommandTests(TestCase):
+    """Команда массовой проверки desync-УИПов в ЧЗ."""
+
+    def setUp(self):
+        self.sku = _create_sku()
+        self.uip = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+            is_desync=True,
+            reservation_date=timezone.now().date(),
+            production_date=timezone.now().date(),
+        )
+
+    @patch(
+        'app_cz.services.party_service.get_reserved_party_numbers',
+        return_value=set(),
+    )
+    @patch(
+        'app_cz.services.desync_resolution.check_uip_in_cz',
+        return_value={
+            'is_error': False,
+            'result': 'registered',
+            'message': '',
+            'number': '04601751026019260101500320000000',
+            'new_status': PartyStatusChoices.REGISTERED,
+        },
+    )
+    def test_command_checks_desync_uips(self, mock_check, mock_reserved):
+        out = StringIO()
+
+        call_command('check_desync_uips', stdout=out)
+
+        mock_check.assert_called_once()
+        self.assertIn('Проверено: 1', out.getvalue())
+        self.assertIn('зарегистрировано: 1', out.getvalue())
+
+
 class SyncPartiesFormatDetectionTests(TestCase):
     """Пункт 2: формат УИП из ЧЗ (локальный vs сгенерированный ЧЗ)."""
 
@@ -3493,8 +3531,6 @@ class CheckUipCzEndpointTests(TestCase):
     """POST /cz/api/check-uip-cz/ — проверка УИП в рассинхроне."""
 
     def setUp(self):
-        from app_cz import views as views_module
-        self.views_module = views_module
         self.sku = _create_sku()
         self.uip = UIP.objects.create(
             product_sku=self.sku,
@@ -3520,8 +3556,8 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_successful_reserve_restores_local_status(self):
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={
                 'is_error': False, 'message_error': 'ОК',
                 'lst_party_number_info': [{'partyNumber': self.uip.number}],
@@ -3543,8 +3579,8 @@ class CheckUipCzEndpointTests(TestCase):
     def _failed_reserve(self, reserved_numbers):
         """Отказ резерва + код не подтверждён; задаём ответ списка резерва ЧЗ."""
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -3676,8 +3712,8 @@ class CheckUipCzEndpointTests(TestCase):
             level=PackagingLevelChoices.UNIT,
         )
         self._login()
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -3706,8 +3742,8 @@ class CheckUipCzEndpointTests(TestCase):
             code='010460175102601921CODE0001',
             level=PackagingLevelChoices.UNIT,
         )
-        with patch.object(
-            self.views_module, 'reserve_party_numbers_cz',
+        with patch(
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={'is_error': True, 'message_error': 'Номер уже занят'},
         ), patch(
             'app_cz.services.code_status.get_cises_statuses',
@@ -4549,7 +4585,7 @@ class AdminBypassesFactoryScopeTests(TestCase):
 
     def test_admin_checks_foreign_uip_in_cz(self):
         with patch(
-            'app_cz.views.reserve_party_numbers_cz',
+            'app_cz.services.party_service.reserve_party_numbers_cz',
             return_value={
                 'is_error': False,
                 'message_error': 'ОК',
