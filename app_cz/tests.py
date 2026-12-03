@@ -2593,11 +2593,15 @@ class TrueApiSessionTokenTests(TestCase):
         """При unitedToken читаем uuidToken (как в «Молвест.Маркировка»)."""
         from app_cz.services.suz_client import get_true_api_session_token
 
-        mock_post.return_value = self._ok_response({'uuidToken': 'TOKEN-UUID'})
+        mock_post.return_value = self._ok_response({
+            'uuidToken': '123e4567-e89b-12d3-a456-426655440000',
+        })
 
         result = get_true_api_session_token()
 
-        self.assertEqual(result['token'], 'TOKEN-UUID')
+        self.assertEqual(
+            result['token'], '123e4567-e89b-12d3-a456-426655440000',
+        )
         self.assertTrue(result['uuid'])
 
     @patch('app_cz.services.suz_client.attached_signed_data',
@@ -2612,6 +2616,27 @@ class TrueApiSessionTokenTests(TestCase):
 
         result = get_true_api_session_token()
         self.assertEqual(result['token'], 'TOKEN-PLAIN')
+
+    @patch('app_cz.services.suz_client.attached_signed_data',
+           return_value=('data', 'SIGNED'))
+    @patch('app_cz.services.suz_client.get_true_api_auth_key',
+           return_value={'uuid': 'u-1', 'data': 'data'})
+    @patch('app_cz.services.suz_client.external_http.post')
+    def test_invalid_uuid_token_not_saved(self, mock_post, *_):
+        """Невалидный uuidToken не сохраняем и не подменяем полем token."""
+        from app_cz.services.suz_client import get_true_api_session_token
+
+        mock_post.return_value = self._ok_response({
+            'uuidToken': 'not-a-uuid',
+            'token': 'JWT-TOKEN',
+        })
+
+        result = get_true_api_session_token()
+
+        self.assertIsNone(result['token'])
+        self.assertIn('UUID', result['message'])
+        self.account.refresh_from_db()
+        self.assertIsNone(self.account.true_api_token)
 
     @patch('app_cz.services.suz_client.get_true_api_auth_key',
            side_effect=Exception('Сервис Честного Знака не отвечает'))
@@ -2736,12 +2761,13 @@ class TrueApiTokenCacheTests(TestCase):
     def test_expired_token_is_refreshed(self, mock_post, *_):
         from app_cz.services.suz_client import get_true_api_session_token
 
+        new_token = '123e4567-e89b-12d3-a456-426655440001'
         self._cache('OLD', -timedelta(minutes=1))
-        mock_post.return_value = self._ok_response({'uuidToken': 'NEW'})
+        mock_post.return_value = self._ok_response({'uuidToken': new_token})
 
         result = get_true_api_session_token()
 
-        self.assertEqual(result['token'], 'NEW')
+        self.assertEqual(result['token'], new_token)
         self.assertEqual(mock_post.call_count, 1)
 
     @patch('app_cz.services.suz_client.attached_signed_data',
@@ -2752,12 +2778,13 @@ class TrueApiTokenCacheTests(TestCase):
     def test_force_refresh_ignores_cache(self, mock_post, *_):
         from app_cz.services.suz_client import get_true_api_session_token
 
+        new_token = '123e4567-e89b-12d3-a456-426655440002'
         self._cache('OLD', timedelta(hours=1))
-        mock_post.return_value = self._ok_response({'uuidToken': 'NEW'})
+        mock_post.return_value = self._ok_response({'uuidToken': new_token})
 
         result = get_true_api_session_token(force_refresh=True)
 
-        self.assertEqual(result['token'], 'NEW')
+        self.assertEqual(result['token'], new_token)
         self.assertEqual(mock_post.call_count, 1)
 
     @patch('app_cz.services.suz_client.get_true_api_auth_key',
@@ -2781,7 +2808,7 @@ class TrueApiTokenCacheTests(TestCase):
         from app_cz.services.suz_client import get_true_api_session_token
 
         mock_post.return_value = self._ok_response({
-            'uuidToken': 'UUID-2',
+            'uuidToken': '123e4567-e89b-12d3-a456-426655440003',
             'expireDate': '2099-01-01T00:00:00.000Z',
         })
 

@@ -254,8 +254,28 @@ def _refresh_true_api_session_token(force_refresh: bool = False) -> dict:
                 ),
             }
 
-        # При unitedToken=True ЧЗ отдаёт uuidToken.
-        token = result.get('uuidToken') or result.get('token')
+        # При unitedToken=True ЧЗ отдаёт uuidToken. Если поле есть, оно
+        # обязано быть UUID; на legacy `token` в этом случае не откатываемся.
+        uuid_token = result.get('uuidToken')
+        if uuid_token:
+            try:
+                uuid.UUID(str(uuid_token))
+            except (ValueError, TypeError, AttributeError):
+                logger.error(
+                    'TrueAPI вернул uuidToken не в формате UUID'
+                )
+                return {
+                    'uuid': row_uuid,
+                    'token': None,
+                    'message': (
+                        'TrueAPI вернул uuidToken не в формате UUID. '
+                        'Проверьте ответ сервиса.'
+                    ),
+                }
+            token = uuid_token
+        else:
+            token = result.get('token')
+
         if not token:
             return {
                 'uuid': row_uuid,
