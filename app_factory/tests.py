@@ -276,6 +276,46 @@ class NKShelfLifeTests(TestCase):
         ]}
         self.assertEqual(_extract_shelf_life_days(raw), 90)
 
+    def test_extract_shelf_life_hours_to_days(self):
+        """72 часа из НК — это 3 дня, а не 72 дня."""
+        from app_factory.services.nk_sync_service import _extract_shelf_life_days
+
+        raw = {'good_attrs': [{
+            'attr_name': 'Срок годности',
+            'attr_value': '72',
+            'attr_value_type': 'ч.',
+        }]}
+        self.assertEqual(_extract_shelf_life_days(raw), 3)
+
+    def test_extract_shelf_life_hours_from_value(self):
+        from app_factory.services.nk_sync_service import _extract_shelf_life_days
+
+        raw = {'good_attrs': [{
+            'attr_name': 'Срок годности',
+            'attr_value': '72 ч.',
+        }]}
+        self.assertEqual(_extract_shelf_life_days(raw), 3)
+
+    def test_extract_shelf_life_hours_rounds_up(self):
+        from app_factory.services.nk_sync_service import _extract_shelf_life_days
+
+        raw = {'good_attrs': [{
+            'attr_name': 'Срок годности',
+            'attr_value': '25',
+            'attr_value_type': 'час.',
+        }]}
+        self.assertEqual(_extract_shelf_life_days(raw), 2)
+
+    def test_extract_shelf_life_minutes_to_days(self):
+        from app_factory.services.nk_sync_service import _extract_shelf_life_days
+
+        raw = {'good_attrs': [{
+            'attr_name': 'Срок годности',
+            'attr_value': '30',
+            'attr_value_type': 'мин.',
+        }]}
+        self.assertEqual(_extract_shelf_life_days(raw), 1)
+
 
 class PackagingSharedAcrossArticlesTests(TestCase):
     """Упаковка по GTIN общая для артикулов; активность артикула её не гасит."""

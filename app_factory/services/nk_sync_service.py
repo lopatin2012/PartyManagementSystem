@@ -9,6 +9,7 @@
 """
 
 import logging
+import math
 from typing import Dict, List, Optional
 
 from app_factory.models import (
@@ -27,18 +28,38 @@ logger = logging.getLogger(__name__)
 # системе поставщика (источник для «Кода внутри организации» / SKU.article).
 SUPPLIER_CODE_ATTR = 'Код товара в учетной системе поставщика'
 
-# Имя атрибута НК со сроком годности в днях (например, «90»).
+# Имя атрибута НК со сроком годности. Единица измерения приходит отдельно
+# в `attr_value_type`: «сут.», «ч.», «мин.» и т.п.
 SHELF_LIFE_ATTR = 'Срок годности'
 
 # Дефолтный срок годности (дней), если в НК атрибут отсутствует/не распознан.
 DEFAULT_SHELF_LIFE_DAYS = 100
 
 
+def _shelf_life_to_days(value: int, unit: str) -> int:
+    """
+    Переводит срок годности в дни по единице измерения НК.
+
+    В НК единица приходит в `attr_value_type`: «сут.», «ч.», «мин.».
+    Если единица не распознана, считаем значение днями (старое поведение).
+    Дробные дни округляем вверх: 72 часа = 3 дня, 30 минут = 1 день.
+    """
+    unit = (unit or '').strip().lower().replace('.', '')
+    if unit.startswith(('ч', 'час')):
+        return max(1, math.ceil(value / 24))
+    if unit.startswith(('мин', 'min')):
+        return max(1, math.ceil(value / (24 * 60)))
+    if unit.startswith(('мес', 'month')):
+        return max(1, value * 30)
+    return max(1, value)
+
+
 def _extract_shelf_life_days(raw_data: Dict) -> Optional[int]:
     """
-    Срок годности из атрибутов карточки НК («Срок годности», в днях).
+    Срок годности из атрибутов карточки НК, приведённый к дням.
 
     Значение может содержать посторонние символы — берём ведущее число.
+    Единица измерения (`attr_value_type`) учитывается: «72 ч.» → 3 дня.
     Возвращает None, если атрибут отсутствует или не распознан.
     """
     import re
@@ -47,11 +68,21 @@ def _extract_shelf_life_days(raw_data: Dict) -> Optional[int]:
         if attr.get('attr_name') != SHELF_LIFE_ATTR:
             continue
         value = str(attr.get('attr_value', '') or '').strip()
+        unit = str(attr.get('attr_value_type', '') or '').strip()
+        if not unit:
+            lower = value.lower()
+            if 'час' in lower or lower.endswith('ч') or lower.endswith('ч.'):
+                unit = 'ч'
+            elif 'мин' in lower:
+                unit = 'мин'
+            elif 'сут' in lower or 'дн' in lower:
+                unit = 'сут'
         match = re.search(r'\d+', value)
         if match:
-            days = int(match.group())
-            if days > 0:
-                return days
+            number = int(match.group())
+            if number <= 0:
+                continue
+            return _shelf_life_to_days(number, unit)
     return None
 
 
