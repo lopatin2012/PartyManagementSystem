@@ -146,6 +146,11 @@ h1 {
     letter-spacing: 1px;
 }
 
+main > h1 {
+    width: 100%;
+    text-align: center;
+}
+
 .subtitle {
     color: rgba(255, 255, 255, 0.7);
     margin-bottom: 0.5rem;
