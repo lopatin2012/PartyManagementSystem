@@ -298,6 +298,8 @@ class MonitoringDashboardTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Мониторинг нагрузки')
         self.assertContains(response, 'monRequestsChart')
+        self.assertContains(response, 'services-status-panel')
+        self.assertContains(response, 'СУЗ (Честный Знак)')
 
     def test_api_returns_series_and_summary(self):
         metrics.record_request_metric(

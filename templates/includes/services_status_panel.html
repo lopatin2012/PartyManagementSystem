@@ -1,0 +1,84 @@
+    <!-- ПАНЕЛЬ СТАТУСОВ СЕРВИСОВ -->
+    <div class="services-status-panel">
+
+        <!-- 1. СУЗ (Честный Знак) -->
+        <div class="status-card {% if not status_suz.is_active %}status-warning{% elif not status_suz.token_valid %}status-danger{% else %}status-success{% endif %}">
+            <div class="status-header">
+                <span class="status-icon"></span>
+                <span class="status-title">СУЗ (Честный Знак)</span>
+            </div>
+            <div class="status-body">
+                {% if is_admin %}
+                    {% if not status_suz.is_active %}
+                        <p class="status-text">Требуется первичная настройка</p>
+                        {% if status_suz.can_manage %}
+                            <button class="btn-status-action" onclick="openSuzModal()">Настроить СУЗ</button>
+                        {% endif %}
+                    {% elif not status_suz.token_valid %}
+                        <p class="status-text">Токен истёк или отсутствует</p>
+                        {% if status_suz.can_manage %}
+                            <button class="btn-status-action btn-danger" onclick="refreshSuzToken(event)">Обновить токен</button>
+                        {% endif %}
+                    {% else %}
+                        <p class="status-text">Токен действителен</p>
+                        <div class="countdown-timer" id="suz-countdown" data-seconds="{{ status_suz.expires_in_seconds }}">
+                            --:--:--
+                        </div>
+                        {% if status_suz.can_manage %}
+                            <div class="admin-actions">
+                                <button class="btn-status-action btn-sm" onclick="refreshSuzToken(event)">Обновить</button>
+                                <button class="btn-status-action btn-sm btn-danger" onclick="resetSuzData()">Сбросить</button>
+                            </div>
+                        {% endif %}
+                    {% endif %}
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- 2. Молвест.Маркировка (Заводы) -->
+        <div class="status-card {% if status_factories.is_ok %}status-success{% else %}status-danger{% endif %}">
+            <div class="status-header">
+                <span class="status-icon"></span>
+                <span class="status-title">Молвест.Маркировка</span>
+            </div>
+            <div class="status-body">
+                {% if status_factories.factories %}
+                    <div class="factories-grid">
+                        {% for factory in status_factories.factories %}
+                            <div class="factory-chip {% if factory.is_ok %}chip-ok{% else %}chip-fail{% endif %}"
+                                 title="{{ factory.name }}: {% if factory.is_ok %}доступен{% else %}недоступен — {{ factory.message }}{% endif %}">
+                                <span class="factory-dot"></span>
+                                <span class="factory-name">{{ factory.name }}</span>
+                            </div>
+                        {% endfor %}
+                    </div>
+                {% else %}
+                    <p class="status-text">Заводы не настроены</p>
+                {% endif %}
+            </div>
+        </div>
+
+        <!-- 3. Общая сводка по сервису -->
+        <div class="status-card {% if status_summary.is_ok %}status-success{% else %}status-danger{% endif %}">
+            <div class="status-header">
+                <span class="status-icon"></span>
+                <span class="status-title">Сервис</span>
+            </div>
+            <div class="status-body">
+                <span class="status-badge-small {% if status_summary.is_ok %}status-success{% else %}status-danger{% endif %}">
+                    {% if status_summary.is_ok %}Работает{% else %}Ошибки: {{ status_summary.checks_failed }}/{{ status_summary.checks_total }}{% endif %}
+                </span>
+                {% for check in status_summary.failed_checks %}
+                    <div class="workshop-status">
+                        <span class="workshop-name">{{ check.name }}</span>
+                        <span class="status-badge-small status-danger" title="{{ check.message }}">
+                            {{ check.message }}
+                        </span>
+                    </div>
+                {% empty %}
+                    <p class="status-text">{{ status_summary.message }}</p>
+                {% endfor %}
+            </div>
+        </div>
+    </div>
+

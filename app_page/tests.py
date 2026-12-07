@@ -396,6 +396,7 @@ class NavigationUipLinkTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, 'href="/uip/"')
+        self.assertNotContains(response, 'services-status-panel')
 
     def test_admin_has_uip_link(self):
         self.client.force_login(
@@ -667,6 +668,11 @@ class StatusPanelLoadMessageTests(TestCase):
     """Панель «Сервис» показывает читаемую причину высокой нагрузки."""
 
     def _get_home(self):
+        self.client.force_login(
+            User.objects.create_superuser(
+                username='panel-admin', password='pass', email='a@a.a',
+            )
+        )
         with patch(
             'config.context_processors.check_factories',
             return_value={'is_ok': True, 'factories': []},
@@ -687,7 +693,7 @@ class StatusPanelLoadMessageTests(TestCase):
                 },
             },
         ):
-            return self.client.get(reverse('home'))
+            return self.client.get(reverse('monitoring'))
 
     def test_load_failure_message_rendered(self):
         response = self._get_home()
@@ -738,7 +744,7 @@ class StatusPanelSnapshotTests(TestCase):
         ) as factories, patch(
             'app_helper.service_helper.diagnose_service',
         ) as diagnose:
-            response = self.client.get(reverse('home'))
+            response = self.client.get(reverse('monitoring'))
 
         self.assertEqual(response.status_code, 200)
         factories.assert_not_called()
@@ -776,7 +782,7 @@ class StatusPanelSnapshotTests(TestCase):
                 },
             },
         ) as diagnose:
-            response = self.client.get(reverse('home'))
+            response = self.client.get(reverse('monitoring'))
 
         self.assertEqual(response.status_code, 200)
         factories.assert_called_once()
@@ -818,22 +824,22 @@ class SuzManageButtonsTests(TestCase):
                 'checks': {'summary': {'name': 'Сводка', 'ok': True}},
             },
         ):
-            return self.client.get(reverse('home'))
+            return self.client.get(reverse('monitoring'))
 
     def test_staff_admin_does_not_see_suz_buttons(self):
         response = self._home(self.staff)
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Токен действителен')
-        self.assertNotContains(response, 'Обновить')
-        self.assertNotContains(response, 'Сбросить')
+        self.assertNotContains(response, 'refreshSuzToken')
+        self.assertNotContains(response, 'resetSuzData')
 
     def test_superuser_sees_suz_buttons(self):
         response = self._home(self.superuser)
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'Обновить')
-        self.assertContains(response, 'Сбросить')
+        self.assertContains(response, 'refreshSuzToken')
+        self.assertContains(response, 'resetSuzData')
 
 
 @STATIC_OVERRIDE
