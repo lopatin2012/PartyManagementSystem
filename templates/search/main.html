@@ -239,11 +239,17 @@
         {% else %}
             <div class="no-query">
                 <p>Введите поисковый запрос.</p>
+                <form class="search-again-form no-query-search" action="{% url 'search' %}" method="get">
+                    <input type="text"
+                           name="q"
+                           class="search-again-input"
+                           placeholder="Вставьте код DataMatrix или номер УИП..."
+                           required
+                           autocomplete="off"
+                           autofocus>
+                    <button type="submit" class="btn-search-again">Поиск</button>
+                </form>
             </div>
         {% endif %}
-
-        <div class="back-to-search">
-            <a href="{% url 'home' %}" class="btn-back">← Новый поиск</a>
-        </div>
     </div>
 {% endblock %}
