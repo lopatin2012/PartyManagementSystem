@@ -269,7 +269,7 @@ footer {
    ========================================== */
 .scheduler-widget {
     max-width: 1400px;
-    margin: 0rem auto;
+    margin: 1rem auto 0;
     padding: 0 3rem;
 }
 
