@@ -1159,6 +1159,14 @@ class SearchResultsCardTests(TestCase):
         self.assertContains(response, 'TASK-EXTERNAL-1')
         self.assertContains(response, 'Завод Тестовый')
 
+    def test_search_result_has_quick_search_form(self):
+        response = self.client.get(reverse('search'), {'q': self.uip.number})
+
+        self.assertContains(response, 'search-again-form')
+        self.assertContains(response, f'value="{self.uip.number}"')
+        self.assertContains(response, 'btn-search-again')
+        self.assertContains(response, '>Поиск</button>')
+
 
 @STATIC_OVERRIDE
 class SearchArchiveFallbackTests(TestCase):
