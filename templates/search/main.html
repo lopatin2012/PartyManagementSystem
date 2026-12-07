@@ -13,10 +13,22 @@
         <h1>Результаты поиска</h1>
 
         {% if query %}
-            <p class="search-info">
-                Найдено: <strong>{{ total_count }}</strong> результатов по запросу
-                "<strong>{{ query }}</strong>"
-                <br>
+            <div class="search-info">
+                <div class="search-info-row">
+                    <span>
+                        Найдено: <strong>{{ total_count }}</strong> результатов
+                    </span>
+                    <form class="search-again-form" action="{% url 'search' %}" method="get">
+                        <input type="text"
+                               name="q"
+                               value="{{ query }}"
+                               class="search-again-input"
+                               placeholder="Вставьте код DataMatrix или номер УИП..."
+                               required
+                               autocomplete="off">
+                        <button type="submit" class="btn-search-again">Поиск</button>
+                    </form>
+                </div>
                 <small>
                     Тип поиска определён автоматически:
                     {% if search_type == 'code' %}
@@ -28,7 +40,7 @@
                 {% if in_archive %}
                     <br><span class="archive-notice">Код найден в архиве (старше 45 дней).</span>
                 {% endif %}
-            </p>
+            </div>
 
             {% if results %}
                 <div class="results-cards">
