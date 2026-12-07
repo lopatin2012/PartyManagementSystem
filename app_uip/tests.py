@@ -1166,6 +1166,14 @@ class SearchResultsCardTests(TestCase):
         self.assertContains(response, f'value="{self.uip.number}"')
         self.assertContains(response, 'btn-search-again')
         self.assertContains(response, '>Поиск</button>')
+        self.assertNotContains(response, 'Новый поиск')
+
+    def test_empty_search_page_has_search_form(self):
+        response = self.client.get(reverse('search'))
+
+        self.assertContains(response, 'search-again-form')
+        self.assertContains(response, '>Поиск</button>')
+        self.assertNotContains(response, 'Новый поиск')
 
 
 @STATIC_OVERRIDE
