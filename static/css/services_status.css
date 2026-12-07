@@ -4,9 +4,9 @@
    Панель статусов сервисов (Горизонтальная).
    ========================================== */
 .services-status-panel {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    align-items: stretch;
     gap: 1rem;
     width: calc(100% - 4rem);
     max-width: 1400px;
@@ -17,9 +17,8 @@
     border: 1px solid var(--input-border);
 }
 
-/* Каждая карточка занимает минимум 160px */
+/* Каждая карточка тянется на высоту самой высокой в ряду */
 .status-card {
-    flex: 1 1 260px;
     min-width: 0;
     max-width: 100%;
     background: rgba(0, 0, 0, 0.2);
@@ -30,7 +29,7 @@
     display: flex;
     flex-direction: column;
     min-height: 120px;
-    align-self: flex-start;
+    align-self: stretch;
 }
 
 /* Цветовые индикаторы статуса */
@@ -139,10 +138,9 @@
    ========================================== */
 .workshop-status {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    flex-wrap: wrap;
-    gap: 0.25rem 0.5rem;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.25rem;
     padding: 0.3rem 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.05);
 }
@@ -153,10 +151,14 @@
 
 .workshop-name {
     font-size: 0.8rem;
+    font-weight: 600;
     color: rgba(255, 255, 255, 0.8);
-    flex: 1 1 120px;
     min-width: 0;
     overflow-wrap: anywhere;
+}
+
+.workshop-status .status-badge-small {
+    width: 100%;
 }
 
 /* ==========================================
@@ -170,7 +172,6 @@
     font-weight: 600;
     width: fit-content;
     max-width: 100%;
-    margin-top: auto;
     white-space: normal;
     overflow-wrap: anywhere;
 }
@@ -247,12 +248,8 @@
    ========================================== */
 @media (max-width: 768px) {
 	.services-status-panel {
-		flex-direction: column;
+		grid-template-columns: 1fr;
 		width: calc(100% - 2rem);
 		margin: 1rem auto;
-	}
-
-	.status-card {
-		flex: 1 1 100%;
 	}
 }
