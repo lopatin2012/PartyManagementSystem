@@ -964,6 +964,47 @@
     font-weight: 600;
 }
 
+/* Сводка по статусам под тулбаром */
+.status-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+}
+
+.status-summary-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.35rem 0.75rem;
+    border: 1px solid var(--input-border);
+    border-radius: 999px;
+    color: rgba(255, 255, 255, 0.75);
+    font-size: 0.85rem;
+    text-decoration: none;
+    transition: all 0.2s ease;
+}
+
+.status-summary-item span {
+    color: var(--accent-yellow);
+    font-weight: 600;
+}
+
+.status-summary-item:hover {
+    border-color: var(--accent-green);
+    color: #fff;
+}
+
+.status-summary-item.active {
+    background: var(--accent-green);
+    border-color: var(--accent-green);
+    color: var(--bg-dark);
+}
+
+.status-summary-item.active span {
+    color: var(--bg-dark);
+}
+
 .toolbar-actions {
     display: flex;
     align-items: center;

@@ -6,7 +6,7 @@ from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Count, Exists, OuterRef, Q
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -218,8 +218,6 @@ class UIPListView(UipPageAccessMixin, TemplateView):
             )
         if desync_only:
             queryset = queryset.filter(is_desync=True)
-        if status_filter and status_filter != 'all':
-            queryset = queryset.filter(status=status_filter)
         if number_filter:
             queryset = queryset.filter(number__icontains=number_filter)
         if article_filter:
@@ -232,6 +230,39 @@ class UIPListView(UipPageAccessMixin, TemplateView):
             queryset = queryset.filter(reservation_date__gte=res_from)
         if res_to:
             queryset = queryset.filter(reservation_date__lte=res_to)
+
+        # === Сводка по всем статусам (до фильтра по статусу) ===
+        counts_by_status = {
+            row['status']: row['count']
+            for row in queryset.order_by().values('status').annotate(
+                count=Count('id')
+            )
+        }
+        all_count = sum(counts_by_status.values())
+        status_counts = [
+            {
+                'value': value,
+                'label': label,
+                'count': counts_by_status.get(value, 0),
+            }
+            for value, label in PartyStatusChoices.choices
+        ]
+
+        # Ссылки на фильтр по статусу с сохранением остальных фильтров.
+        status_params = get.copy()
+        status_params.pop('page', None)
+        status_params.pop('status', None)
+        for item in status_counts:
+            params = status_params.copy()
+            if item['value']:
+                params['status'] = item['value']
+            item['url'] = '?' + params.urlencode()
+        all_status_params = status_params.copy()
+        all_status_url = '?' + all_status_params.urlencode()
+
+        # Фильтр по статусу применяем последним.
+        if status_filter and status_filter != 'all':
+            queryset = queryset.filter(status=status_filter)
 
         # === Количество зарезервированных УИП (без пагинации, по текущему фильтру) ===
         reserved_count = queryset.filter(
@@ -289,6 +320,9 @@ class UIPListView(UipPageAccessMixin, TemplateView):
             'page_range': page_range,
             'total_count': paginator.count,
             'reserved_count': reserved_count,
+            'all_count': all_count,
+            'status_counts': status_counts,
+            'all_status_url': all_status_url,
             'query_string': query_string,
             'start_item': start_item,
             'end_item': end_item,

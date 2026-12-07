@@ -303,6 +303,49 @@ class UipListViewDesyncFilterTests(TestCase):
         self.assertEqual(response.context['total_count'], 2)
         self.assertFalse(response.context['desync_only'])
 
+    def test_status_summary_counts_all_statuses(self):
+        from app_uip.models import PartyStatusChoices
+
+        self._uip('21', False)
+        registered = self._uip('22', False)
+        registered.status = PartyStatusChoices.REGISTERED
+        registered.save(update_fields=['status'])
+        deleted = self._uip('23', False)
+        deleted.status = PartyStatusChoices.DELETED
+        deleted.save(update_fields=['status'])
+
+        response = self.client.get(reverse('uip_list'))
+
+        counts = {
+            item['value']: item['count']
+            for item in response.context['status_counts']
+        }
+        self.assertEqual(counts[PartyStatusChoices.RESERVED_LOCAL], 1)
+        self.assertEqual(counts[PartyStatusChoices.REGISTERED], 1)
+        self.assertEqual(counts[PartyStatusChoices.DELETED], 1)
+        self.assertEqual(response.context['all_count'], 3)
+        self.assertEqual(response.context['total_count'], 3)
+
+    def test_status_filter_keeps_full_summary(self):
+        from app_uip.models import PartyStatusChoices
+
+        self._uip('24', False)
+        registered = self._uip('25', False)
+        registered.status = PartyStatusChoices.REGISTERED
+        registered.save(update_fields=['status'])
+
+        response = self.client.get(
+            reverse('uip_list'), {'status': PartyStatusChoices.REGISTERED},
+        )
+
+        self.assertEqual(response.context['total_count'], 1)
+        counts = {
+            item['value']: item['count']
+            for item in response.context['status_counts']
+        }
+        self.assertEqual(counts[PartyStatusChoices.RESERVED_LOCAL], 1)
+        self.assertEqual(counts[PartyStatusChoices.REGISTERED], 1)
+
     def test_action_buttons_do_not_submit_filter_form(self):
         """Кнопки действий внутри формы фильтров не должны её отправлять.
 

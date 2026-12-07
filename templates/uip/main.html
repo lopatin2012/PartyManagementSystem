@@ -200,6 +200,20 @@
         </div>
     </div>
 
+    <!-- СВОДКА ПО СТАТУСАМ -->
+    <div class="status-summary">
+        <a href="{{ all_status_url }}"
+           class="status-summary-item {% if not current_status %}active{% endif %}">
+            Все <span>{{ all_count }}</span>
+        </a>
+        {% for item in status_counts %}
+            <a href="{{ item.url }}"
+               class="status-summary-item {% if current_status == item.value %}active{% endif %}">
+                {{ item.label }} <span>{{ item.count }}</span>
+            </a>
+        {% endfor %}
+    </div>
+
     <!-- ФОРМА ФИЛЬТРОВ (оборачивает и таблицу, и пустое состояние) -->
     <form id="uipFilterForm" method="get" action="">
         {% if page_obj %}
