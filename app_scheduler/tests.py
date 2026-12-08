@@ -84,7 +84,7 @@ class ScheduleRegistrationTests(SimpleTestCase):
 
         entries = {name: interval for name, interval, _ in SCHEDULE}
         self.assertIn('sync_parties', entries)
-        self.assertEqual(entries['sync_parties'], timedelta(minutes=30))
+        self.assertEqual(entries['sync_parties'], timedelta(minutes=10))
         self.assertTrue(hasattr(sync_parties_task, 'enqueue'))
 
     def test_resolve_desync_task_in_schedule(self):
