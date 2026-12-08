@@ -1,9 +1,15 @@
+from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
-from .models import UIP, UIPStatusLog, ProductionParty, PartyStatusChoices
+from .models import (
+    UIP,
+    UIPStatusLog,
+    ProductionParty,
+    PartyStatusChoices,
+)
 
 
 # ==========================================
@@ -106,11 +112,49 @@ class UIPStatusLogInline(admin.TabularInline):
         return False
 
 
+class UIPAdminForm(forms.ModelForm):
+    """Валидация статуса в админке по state machine."""
+
+    class Meta:
+        model = UIP
+        fields = '__all__'
+
+    def clean_status(self):
+        new_status = self.cleaned_data.get('status')
+        if not new_status:
+            return new_status
+
+        if self.instance._state.adding:
+            if new_status not in UIP.INITIAL_STATUSES:
+                raise forms.ValidationError(
+                    'Новый УИП можно создать только в статусе '
+                    'draft, reserved_cz или reserved_local.'
+                )
+            return new_status
+
+        old_status = (
+            UIP.objects.filter(pk=self.instance.pk)
+            .values_list('status', flat=True)
+            .first()
+        )
+        if (
+                old_status
+                and old_status != new_status
+                and not UIP.is_transition_allowed(old_status, new_status)
+        ):
+            raise forms.ValidationError(
+                f'Недопустимый переход статуса: '
+                f'{old_status} -> {new_status}.'
+            )
+        return new_status
+
+
 # ==========================================
 # Админка для УИП.
 # ==========================================
 @admin.register(UIP)
 class UIPAdmin(admin.ModelAdmin):
+    form = UIPAdminForm
     list_display = (
         'number', 'product_sku', status_colored, 'desync_indicator',
         'planned_and_produced',
@@ -210,6 +254,8 @@ class UIPAdmin(admin.ModelAdmin):
 
         if change:
             old_status = UIP.objects.filter(pk=obj.pk).values_list('status', flat=True).first()
+            if old_status and old_status != obj.status:
+                obj.apply_status_dates(obj.status)
             super().save_model(request, obj, form, change)
             if old_status and old_status != obj.status:
                 UIPStatusLog.objects.create(

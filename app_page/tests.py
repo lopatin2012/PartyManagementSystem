@@ -361,8 +361,9 @@ class UipListViewDesyncFilterTests(TestCase):
             external_number_task='task-1',
         )
         draft = self._uip('16', False)
-        draft.status = PartyStatusChoices.DRAFT
-        draft.save(update_fields=['status'])
+        draft.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         html = self.client.get(reverse('uip_list')).content.decode()
 

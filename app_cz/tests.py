@@ -1531,6 +1531,136 @@ class ReservePartyNumbersCzErrorKindTests(SimpleTestCase):
         self.assertEqual(result['error_kind'], 'network')
 
 
+class CheckRegisteredPartyNumbersTests(SimpleTestCase):
+    """Проверка выпущенных партий через /party-numbers/check."""
+
+    PARTY_OK = '04601751028990261011134240000000'
+    PARTY_404 = '04601751028990261011134240000001'
+    PARTY_422 = '04601751028990261011134240000002'
+
+    def _response(self, status_code, body):
+        response = Mock(status_code=status_code, text=json.dumps(body))
+        response.json.return_value = body
+        return response
+
+    def test_maps_found_and_error_items(self):
+        from app_cz.suz_config import SUZ
+
+        body = {
+            'partyNumberInfo': [
+                {'partyNumber': self.PARTY_OK, 'gtin': '04601751028990'},
+                {
+                    'partyNumber': self.PARTY_404,
+                    'errorCode': 404,
+                    'errorMessage': 'Партия не найдена в реестре',
+                },
+                {
+                    'partyNumber': self.PARTY_422,
+                    'errorCode': 422,
+                    'errorMessage': 'Не найдены сведения о нанесении кодов',
+                },
+            ],
+        }
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch(
+            'app_cz.services.party_service.external_http.post',
+            return_value=self._response(200, body),
+        ) as mock_post:
+            result = party_service.check_registered_party_numbers([
+                self.PARTY_OK, self.PARTY_404, self.PARTY_422,
+            ])
+
+        self.assertFalse(result['is_error'])
+        self.assertEqual(result['registered'], {
+            self.PARTY_OK: True,
+            self.PARTY_404: False,
+            self.PARTY_422: False,
+        })
+        self.assertEqual(result['details'][self.PARTY_OK]['gtin'], '04601751028990')
+        self.assertEqual(mock_post.call_args.args[1], SUZ.check_party_numbers)
+
+    def test_network_error_is_reported(self):
+        import requests
+
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch(
+            'app_cz.services.party_service.external_http.post',
+            side_effect=requests.exceptions.ConnectionError('boom'),
+        ):
+            result = party_service.check_registered_party_numbers([
+                self.PARTY_OK,
+            ])
+
+        self.assertTrue(result['is_error'])
+        self.assertEqual(result['error_kind'], 'network')
+        self.assertEqual(result['registered'], {})
+
+    def test_missing_token_is_reported(self):
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'message': 'нет токена'},
+        ):
+            result = party_service.check_registered_party_numbers([
+                self.PARTY_OK,
+            ])
+
+        self.assertTrue(result['is_error'])
+        self.assertEqual(result['error_kind'], 'token')
+
+    def test_long_list_is_split_into_chunks_of_50(self):
+        numbers = [f'{i:032d}' for i in range(51)]
+
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch.object(
+            party_service, '_check_party_numbers_chunk',
+            side_effect=[
+                {'is_error': False, 'registered': {n: True for n in numbers[:50]}},
+                {'is_error': False, 'registered': {numbers[50]: True}},
+            ],
+        ) as mock_chunk:
+            result = party_service.check_registered_party_numbers(numbers)
+
+        self.assertFalse(result['is_error'])
+        self.assertEqual(mock_chunk.call_count, 2)
+        self.assertEqual(len(mock_chunk.call_args_list[0].args[0]), 50)
+        self.assertEqual(len(mock_chunk.call_args_list[1].args[0]), 1)
+        self.assertEqual(len(result['registered']), 51)
+
+    def test_http_error_keeps_partial_results(self):
+        numbers = [f'{i:032d}' for i in range(51)]
+
+        with patch.object(
+            party_service, 'get_true_api_session_token',
+            return_value={'token': 't'},
+        ), patch.object(
+            party_service, '_check_party_numbers_chunk',
+            side_effect=[
+                {
+                    'is_error': False,
+                    'registered': {n: True for n in numbers[:50]},
+                },
+                {
+                    'is_error': True,
+                    'error_kind': 'network',
+                    'message_error': 'boom',
+                    'registered': {},
+                },
+            ],
+        ):
+            result = party_service.check_registered_party_numbers(numbers)
+
+        self.assertTrue(result['is_error'])
+        self.assertEqual(result['error_kind'], 'network')
+        self.assertEqual(len(result['registered']), 50)
+        self.assertEqual(result['registered'][numbers[0]], True)
+
+
 class SyncPartiesFormatDetectionTests(TestCase):
     """Пункт 2: формат УИП из ЧЗ (локальный vs сгенерированный ЧЗ)."""
 
@@ -3886,6 +4016,20 @@ class GenerateExistingUipReserveTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertEqual(uip.reservation_date, old_date)
 
+    def test_terminal_target_status_is_rejected(self):
+        result = party_service.generate_uip(
+            self.sku,
+            self.production_date,
+            'local',
+            target_status=PartyStatusChoices.REGISTERED,
+            skip_cz=True,
+            is_external_service=True,
+        )
+
+        self.assertTrue(result['is_error'])
+        self.assertIn('Недопустимый начальный статус', result['message'])
+        self.assertFalse(UIP.objects.filter(number=self.number).exists())
+
     def test_draft_without_request_stays_draft(self):
         uip = self._uip(PartyStatusChoices.DRAFT)
 
@@ -4145,8 +4289,9 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         response = self._failed_reserve({self.uip.number})
 
@@ -4158,8 +4303,9 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertFalse(self.uip.is_desync)
 
     def test_draft_not_in_cz_reserve_becomes_registered(self):
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         response = self._failed_reserve(set())
 
@@ -4172,8 +4318,9 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_draft_with_applied_code_becomes_registered(self):
         """Черновик с нанесённым (В обороте) кодом → registered."""
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
         party = ProductionParty.objects.create(
             uip=self.uip, production_party='1', external_number_task='task-1',
         )

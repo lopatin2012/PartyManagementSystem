@@ -2,6 +2,8 @@
 
 from datetime import timedelta
 
+from django.conf import settings
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Q
@@ -24,15 +26,101 @@ from app_helper.access import IsAppAdmin
 from app_uip.models import UIP, PartyStatusChoices
 from app_uip.serializers import (
     UIPStatusSerializer,
+    UIPStatusV2Serializer,
     UIPBatchStatusSerializer,
     UIPActiveListSerializer,
+    UIPActiveListV2Serializer,
     UIPBatchResultSerializer,
+    UIPBatchResultV2Serializer,
     UIPReserveRequestSerializer,
     CISCodeSearchResultSerializer,
     CISCodeArchiveSearchResultSerializer,
 )
 from app_uip.services.uip_reserve import reserve_uips
-from app_cz.services.party_service import find_sku_by_gtin
+from app_cz.services.party_service import (
+    find_sku_by_gtin,
+    check_registered_party_numbers,
+    get_reserved_party_numbers,
+)
+
+
+_RESERVED_CACHE_KEY = 'uip_v2:cz_reserved_numbers'
+_RESERVED_CACHE_MISS = object()
+
+
+def _is_true_param(value) -> bool:
+    """Разбор query-флага: true/1/yes/on."""
+    return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _get_reserved_party_numbers_cached():
+    """
+    Список резерва ЧЗ для v2 с TTL-кэшем.
+
+    Кэш только у v2: задачам подтверждения снятия с резерва нужен свежий
+    список после каждого чанка отчётов, поэтому глобально его не кэшируем.
+    """
+    cached = cache.get(_RESERVED_CACHE_KEY, _RESERVED_CACHE_MISS)
+    if cached is not _RESERVED_CACHE_MISS:
+        return cached
+
+    reserved = get_reserved_party_numbers()
+    ttl = int(getattr(settings, 'UIP_V2_RESERVE_CACHE_TTL', 30) or 0)
+    if ttl > 0:
+        if reserved is None:
+            # Короткий negative cache: ЧЗ недоступен, не долбим его каждым
+            # запросом, но и не скрываем восстановление дольше 5 секунд.
+            cache.set(_RESERVED_CACHE_KEY, None, min(ttl, 5))
+        else:
+            cache.set(_RESERVED_CACHE_KEY, reserved, ttl)
+    return reserved
+
+
+def _build_status_flags(uips, *, check_cz: bool) -> dict:
+    """
+    Флаги is_registered/is_reserved для сериализаторов v2.
+
+    is_registered: registered/closed/archived — true без запроса в ЧЗ;
+    для остальных — результат проверки в ЧЗ, при недоступности — локальный
+    статус. is_reserved: всегда сверяется со списком резерва ЧЗ; если
+    список недоступен — локальный статус (reserved_cz/reserved_local).
+    """
+    uips = list(uips)
+    numbers = [uip.number for uip in uips]
+
+    # registered/closed/archived уже зарегистрированы по state machine,
+    # поэтому в ЧЗ по ним не ходим: это экономит внешние запросы.
+    numbers_to_check = [
+        uip.number for uip in uips if not uip.is_registered
+    ]
+
+    registered = {}
+    if check_cz and numbers_to_check:
+        result = check_registered_party_numbers(numbers_to_check)
+        registered = result.get('registered') or {}
+
+    reserved_numbers = None
+    if numbers:
+        reserved_numbers = _get_reserved_party_numbers_cached()
+
+    flags = {}
+    for uip in uips:
+        # CLOSED возможен только после REGISTERED, ARCHIVED — только после
+        # CLOSED. Поэтому все три статуса означают, что УИП был зарегистрирован,
+        # и is_registered для них всегда true.
+        is_registered = (
+            uip.is_registered
+            or bool(registered.get(uip.number))
+        )
+        if reserved_numbers is None:
+            is_reserved = uip.is_reserved
+        else:
+            is_reserved = uip.number in reserved_numbers
+        flags[uip.number] = {
+            'is_registered': is_registered,
+            'is_reserved': is_reserved,
+        }
+    return flags
 
 
 class UIPStatusViewSet(viewsets.ViewSet):
@@ -250,6 +338,254 @@ class UIPStatusViewSet(viewsets.ViewSet):
         paginator = Paginator(queryset, page_size)
         page_obj = paginator.get_page(request.query_params.get('page') or 1)
         serializer = UIPActiveListSerializer(page_obj.object_list, many=True)
+        return Response({
+            'count': paginator.count,
+            'page': page_obj.number,
+            'page_size': page_size,
+            'result': serializer.data
+        })
+
+
+class UIPStatusV2ViewSet(viewsets.ViewSet):
+    """
+    API v2 для проверки статусов УИП.
+
+    Дополнительно возвращает:
+    * is_registered — партия выпущена (проверка в ЧЗ, локальный fallback);
+    * is_reserved — номер находится в резерве (всегда сверяется со списком
+      резерва ЧЗ, при недоступности — локальный статус).
+
+    Недействующий УИП (draft/deleted) и отсутствующий номер — HTTP 404.
+
+    GET  /api/v2/status_parties/{number}/ — проверка одного УИП
+    POST /api/v2/status_parties/batch/ — проверка списка УИП
+    GET  /api/v2/status_parties/active/ — список действующих УИП
+    """
+
+    lookup_field = 'number'
+    queryset = UIP.objects.all()
+
+    @extend_schema(
+        tags=['УИП'],
+        operation_id='status_parties_v2_retrieve',
+        summary='Статус одного УИП (v2)',
+        responses={
+            200: UIPStatusV2Serializer,
+            404: UIPStatusV2Serializer,
+        },
+    )
+    def retrieve(self, request, number=None):
+        """GET /api/v2/status_parties/{number}/ — статус одного УИП."""
+        try:
+            uip = UIP.objects.select_related('product_sku__product').get(
+                number=number
+            )
+        except UIP.DoesNotExist:
+            return Response({
+                'number': number,
+                'status': None,
+                'status_display': None,
+                'is_active': False,
+                'is_registered': False,
+                'is_reserved': False,
+                'detail': 'УИП не найден в системе',
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        flags = _build_status_flags([uip], check_cz=True)
+        serializer = UIPStatusV2Serializer(
+            uip, context={'status_flags': flags}
+        )
+        data = serializer.data
+        # Недействующий УИП (draft/deleted) — тоже 404, как в v1.
+        if not data['is_active']:
+            return Response(data, status=status.HTTP_404_NOT_FOUND)
+        return Response(data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['УИП'],
+        operation_id='status_parties_v2_batch',
+        summary='Пакетная проверка статусов УИП (v2)',
+        request=UIPBatchStatusSerializer,
+        responses={
+            200: UIPBatchResultV2Serializer,
+            404: UIPBatchResultV2Serializer,
+        },
+    )
+    @action(detail=False, methods=['post'], url_path='batch')
+    def batch_check(self, request):
+        """
+        POST /api/v2/status_parties/batch/
+
+        Тело запроса:
+        {
+            "numbers": ["...", "..."]
+        }
+        """
+        serializer = UIPBatchStatusSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                serializer.errors, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        numbers = serializer.validated_data['numbers']
+
+        found_uips = list(
+            UIP.objects.filter(number__in=numbers).select_related(
+                'product_sku__product'
+            )
+        )
+        found_numbers = {uip.number for uip in found_uips}
+        not_found_numbers = [n for n in numbers if n not in found_numbers]
+
+        flags = _build_status_flags(found_uips, check_cz=True)
+        details = UIPStatusV2Serializer(
+            found_uips, many=True, context={'status_flags': flags}
+        ).data
+
+        all_active = all(
+            uip.status in UIP.ACTIVE_STATUSES for uip in found_uips
+        )
+        response_data = {
+            'total': len(numbers),
+            'found': len(found_uips),
+            'not_found': not_found_numbers,
+            'details': details,
+        }
+
+        # 404 — если хотя бы один номер отсутствует или недействующий.
+        if not_found_numbers or not all_active:
+            return Response(
+                response_data, status=status.HTTP_404_NOT_FOUND
+            )
+        return Response(response_data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['УИП'],
+        operation_id='status_parties_v2_active',
+        summary='Список действующих УИП (v2)',
+        parameters=[
+            OpenApiParameter(
+                name='include_all_statuses',
+                type=OpenApiTypes.BOOL,
+                location=OpenApiParameter.QUERY,
+                description='Если true — вернуть ВСЕ УИПы, '
+                            'без фильтра по действующим статусам'
+            ),
+            OpenApiParameter(name='product_id', type=OpenApiTypes.UUID, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='product_article', type=OpenApiTypes.STR, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='gtin', type=OpenApiTypes.STR, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='search', type=OpenApiTypes.STR, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='production_date_from', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='production_date_to', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='reservation_date_from', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='reservation_date_to', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='page', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY),
+            OpenApiParameter(name='page_size', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY),
+        ],
+        responses={200: UIPActiveListV2Serializer(many=True)},
+    )
+    @action(detail=False, methods=['get'], url_path='active')
+    def active_list(self, request):
+        """
+        GET /api/v2/status_parties/active/
+
+        По умолчанию: зарезервированные УИП + зарегистрированные за
+        последние 7 дней. is_registered в списке считается по локальному
+        статусу, чтобы не делать запросы в ЧЗ на каждую страницу.
+        is_reserved всегда сверяется со списком резерва ЧЗ; при
+        недоступности списка используется локальный статус.
+        """
+        include_all = _is_true_param(
+            request.query_params.get('include_all_statuses')
+        )
+
+        if include_all:
+            queryset = UIP.objects.select_related(
+                'product_sku__product'
+            ).order_by('-created_at')
+        else:
+            queryset = UIP.objects.filter(
+                status__in=UIP.ACTIVE_STATUSES
+            ).select_related('product_sku__product').order_by('-created_at')
+
+        product_id = request.query_params.get('product_id')
+        if product_id:
+            queryset = queryset.filter(product_sku__product_id=product_id)
+
+        product_article = request.query_params.get('product_article')
+        if product_article:
+            queryset = queryset.filter(
+                product_sku__article__icontains=product_article
+            )
+
+        gtin = request.query_params.get('gtin')
+        if gtin:
+            queryset = queryset.filter(number__startswith=gtin)
+
+        search = request.query_params.get('search')
+        if search:
+            queryset = queryset.filter(number__icontains=search)
+
+        production_date_from = request.query_params.get('production_date_from')
+        production_date_to = request.query_params.get('production_date_to')
+        reservation_date_from = request.query_params.get(
+            'reservation_date_from'
+        )
+        reservation_date_to = request.query_params.get('reservation_date_to')
+
+        if production_date_from:
+            queryset = queryset.filter(
+                production_date__gte=production_date_from
+            )
+        if production_date_to:
+            queryset = queryset.filter(
+                production_date__lte=production_date_to
+            )
+        if reservation_date_from:
+            queryset = queryset.filter(
+                reservation_date__gte=reservation_date_from
+            )
+        if reservation_date_to:
+            queryset = queryset.filter(
+                reservation_date__lte=reservation_date_to
+            )
+
+        if (
+                not include_all
+                and not (
+                        production_date_from
+                        or production_date_to
+                        or reservation_date_from
+                        or reservation_date_to
+                )
+        ):
+            seven_days_ago = timezone.now().date() - timedelta(days=7)
+            queryset = queryset.filter(
+                Q(status__in=[
+                    PartyStatusChoices.RESERVED_CZ,
+                    PartyStatusChoices.RESERVED_LOCAL
+                ]) |
+                Q(
+                    status=PartyStatusChoices.REGISTERED,
+                    production_date__gte=seven_days_ago
+                )
+            )
+
+        try:
+            page_size = int(request.query_params.get('page_size') or 1000)
+        except (TypeError, ValueError):
+            page_size = 1000
+        page_size = max(1, min(page_size, 1000))
+
+        paginator = Paginator(queryset, page_size)
+        page_obj = paginator.get_page(request.query_params.get('page') or 1)
+
+        flags = _build_status_flags(page_obj.object_list, check_cz=False)
+        serializer = UIPActiveListV2Serializer(
+            page_obj.object_list,
+            many=True,
+            context={'status_flags': flags},
+        )
         return Response({
             'count': paginator.count,
             'page': page_obj.number,

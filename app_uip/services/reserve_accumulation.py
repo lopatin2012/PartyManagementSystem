@@ -680,6 +680,7 @@ def restore_pg_failed_drafts(dry_run: bool = True, limit: int = 0) -> dict:
                     'Возвращён в черновик: резерв не удался из-за '
                     'отсутствия товарной группы (pg)'
                 ),
+                force=True,
             )
             summary['restored'] += 1
         except Exception as exc:  # noqa: BLE001 — один сбой не роняет прогон

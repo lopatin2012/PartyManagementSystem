@@ -42,6 +42,21 @@ logger = logging.getLogger(__name__)
 MAX_BATCH_SIZE = 50
 
 
+def _reserved_target_status(target_status=None) -> str:
+    """
+    Приводит целевой статус резервирования к reserved_cz/reserved_local.
+
+    Через API нельзя вернуть УИП сразу в registered/closed/archived:
+    такие статусы достигаются только переходами state machine.
+    """
+    if target_status in (
+            PartyStatusChoices.RESERVED_CZ,
+            PartyStatusChoices.RESERVED_LOCAL,
+    ):
+        return target_status
+    return PartyStatusChoices.RESERVED_LOCAL
+
+
 def uip_draft_mode() -> bool:
     """
     Глобальный режим черновиков УИП (настройка UIP_DRAFT_MODE).
@@ -966,6 +981,180 @@ def reserve_party_numbers_cz(
         }
 
 
+def _check_party_numbers_chunk(
+        party_numbers: list[str],
+        token: str,
+) -> dict:
+    """
+    Один запрос к True API `/party-numbers/check` (не более 50 номеров).
+
+    :return: {'is_error': bool, 'error_kind': str, 'message_error': str,
+              'registered': {number: bool}, 'details': {number: dict}}
+    """
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+    }
+    data = json.dumps(
+        {'partyNumbers': party_numbers},
+        separators=(',', ':'),
+        ensure_ascii=False,
+    )
+
+    try:
+        wait_suz_request('/api/v3/true-api/party-numbers/check')
+        response = external_http.post(
+            'cz',
+            SUZ.check_party_numbers,
+            headers=headers,
+            data=data,
+            timeout=15,
+        )
+    except requests.exceptions.RequestException as e:
+        logger.error(f'Сетевая ошибка при проверке партий в ЧЗ: {e}')
+        return {
+            'is_error': True,
+            'error_kind': 'network',
+            'message_error': f'Ошибка соединения с ЧЗ: {str(e)}',
+            'registered': {},
+            'details': {},
+        }
+
+    if response.status_code != 200:
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        detail = _extract_cz_error(body, response.status_code, response.text)
+        error_kind = 'cz'
+        if response.status_code == 401:
+            error_kind = 'token'
+        elif response.status_code == 403:
+            error_kind = 'access'
+        elif response.status_code == 429 or response.status_code >= 500:
+            error_kind = 'network'
+        log_message = (
+            f'Ошибка проверки партий в ЧЗ {response.status_code}: '
+            f'{response.text[:500]}'
+        )
+        if response.status_code == 404:
+            # Метод появился в API 648.0; до его включения работаем по
+            # локальному статусу и не засоряем журнал ошибками.
+            logger.info(log_message)
+        else:
+            logger.error(log_message)
+        return {
+            'is_error': True,
+            'error_kind': error_kind,
+            'message_error': detail,
+            'http_status': response.status_code,
+            'registered': {},
+            'details': {},
+        }
+
+    try:
+        body = response.json()
+    except ValueError:
+        return {
+            'is_error': True,
+            'error_kind': 'cz',
+            'message_error': 'ЧЗ вернул некорректный JSON при проверке партий.',
+            'registered': {},
+            'details': {},
+        }
+
+    registered = {}
+    details = {}
+    for item in body.get('partyNumberInfo', []) or []:
+        number = item.get('partyNumber')
+        if not number:
+            continue
+        details[number] = item
+        # Партия найдена среди выпущенных, если ЧЗ не вернул ошибку по номеру.
+        error_code = item.get('errorCode')
+        registered[number] = error_code in (None, '', 0, '0')
+
+    return {
+        'is_error': False,
+        'error_kind': '',
+        'message_error': 'Ошибки отсутствуют',
+        'registered': registered,
+        'details': details,
+    }
+
+
+def check_registered_party_numbers(party_numbers: list[str]) -> dict:
+    """
+    Проверяет, выпущены ли партии (есть ли сведения о нанесении кодов).
+
+    Использует метод True API `/api/v3/true-api/party-numbers/check`
+    (появился в версии API 648.0). Метод проверяет только выпущенные
+    партии, поэтому найденная партия считается зарегистрированной.
+
+    Номера проверяются пачками по 50; при ошибке одной пачки результаты
+    остальных сохраняются, а номер без результата вызывающий код может
+    проверить по локальному статусу.
+
+    :return: {'is_error': bool, 'error_kind': str, 'message_error': str,
+              'http_status': int | None, 'registered': {number: bool},
+              'details': {number: dict}}
+    """
+    numbers = list(dict.fromkeys(
+        str(number).strip()
+        for number in party_numbers
+        if str(number).strip()
+    ))
+    if not numbers:
+        return {
+            'is_error': True,
+            'error_kind': 'validation',
+            'message_error': 'Список партий пуст.',
+            'registered': {},
+            'details': {},
+        }
+
+    token_result = get_true_api_session_token()
+    token = token_result.get('token')
+    if not token:
+        result = _token_error_result(token_result)
+        result.update({'registered': {}, 'details': {}})
+        return result
+
+    registered = {}
+    details = {}
+    errors = []
+    for start in range(0, len(numbers), MAX_BATCH_SIZE):
+        chunk = numbers[start:start + MAX_BATCH_SIZE]
+        result = _check_party_numbers_chunk(chunk, token)
+        registered.update(result.get('registered') or {})
+        details.update(result.get('details') or {})
+        if result.get('is_error'):
+            errors.append(result)
+            # Без токена/доступа следующие пачки тоже не пройдут.
+            if result.get('error_kind') in ('token', 'access'):
+                break
+
+    if errors:
+        first = errors[0]
+        return {
+            'is_error': True,
+            'error_kind': first.get('error_kind', ''),
+            'message_error': first.get('message_error', ''),
+            'http_status': first.get('http_status'),
+            'registered': registered,
+            'details': details,
+        }
+
+    return {
+        'is_error': False,
+        'error_kind': '',
+        'message_error': 'Ошибки отсутствуют',
+        'registered': registered,
+        'details': details,
+    }
+
+
 def get_all_reserved_parties() -> dict:
     """
     Получает список всех зарезервированных партий со стороны ЧЗ.
@@ -1119,15 +1308,36 @@ def close_party_reservation(
                     'status_close': False,
                     'message': reason,
                 }
-            changed = uip.change_status(
-                PartyStatusChoices.REGISTERED,
-                source='service',
-                note='Отчёт о нанесении отправлен, партия снята с резерва',
-            )
-            if changed:
-                logger.info(f"Партия {batch_number} переведена в статус REGISTERED.")
+            if UIP.is_transition_allowed(
+                    uip.status, PartyStatusChoices.REGISTERED):
+                changed = uip.change_status(
+                    PartyStatusChoices.REGISTERED,
+                    source='service',
+                    note='Отчёт о нанесении отправлен, партия снята с резерва',
+                )
+                if changed:
+                    logger.info(
+                        f"Партия {batch_number} переведена в статус REGISTERED."
+                    )
+                else:
+                    logger.info(
+                        f"Партия {batch_number} уже находилась в статусе "
+                        f"REGISTERED."
+                    )
+            elif uip.status in (
+                    PartyStatusChoices.REGISTERED,
+                    PartyStatusChoices.CLOSED,
+                    PartyStatusChoices.ARCHIVED,
+            ):
+                logger.info(
+                    f"Партия {batch_number} уже зарегистрирована "
+                    f"(статус {uip.status}), статус не меняется."
+                )
             else:
-                logger.info(f"Партия {batch_number} уже находилась в статусе REGISTERED.")
+                logger.warning(
+                    f"Партия {batch_number}: отчёт отправлен, но переход "
+                    f"{uip.status} -> REGISTERED недопустим."
+                )
         else:
             logger.warning(f"УИП {batch_number} не найден в локальной БД, но отчёт в ЧЗ отправлен успешно.")
 
@@ -1633,6 +1843,12 @@ def _restore_burned_uip(
     if uip.status != PartyStatusChoices.DELETED:
         return False
 
+    if target_status not in (
+            PartyStatusChoices.RESERVED_CZ,
+            PartyStatusChoices.RESERVED_LOCAL,
+    ):
+        target_status = PartyStatusChoices.RESERVED_LOCAL
+
     with transaction.atomic():
         uip.reservation_date = timezone.now().date()
         uip.is_desync = False
@@ -1663,7 +1879,7 @@ def restore_burned_uips(
     if not party_numbers:
         return []
 
-    target = target_status or PartyStatusChoices.RESERVED_LOCAL
+    target = _reserved_target_status(target_status)
     restored = []
     for uip in UIP.objects.filter(
         number__in=party_numbers,
@@ -1728,9 +1944,7 @@ def _reserve_existing_uip(
             ),
         }
 
-    target = target_status or PartyStatusChoices.RESERVED_LOCAL
-    if target not in PartyStatusChoices.values:
-        target = PartyStatusChoices.RESERVED_LOCAL
+    target = _reserved_target_status(target_status)
 
     note = (
         'Резервирование по запросу: черновик зарезервирован в ЧЗ'
@@ -1808,9 +2022,7 @@ def _re_reserve_burned_uip(
             ),
         }
 
-    target = target_status or PartyStatusChoices.RESERVED_LOCAL
-    if target not in PartyStatusChoices.values:
-        target = PartyStatusChoices.RESERVED_LOCAL
+    target = _reserved_target_status(target_status)
 
     with transaction.atomic():
         uip.product_sku = product_sku
@@ -1899,10 +2111,14 @@ def _generate_local_uip(
             if skip_cz else PartyStatusChoices.RESERVED_LOCAL
         )
 
-    if target_status not in PartyStatusChoices.values:
+    if target_status not in UIP.INITIAL_STATUSES:
         return {
             'is_error': True,
-            'message': f'Недопустимый статус: {target_status}'
+            'message': (
+                f'Недопустимый начальный статус: {target_status}. '
+                f'Новый УИП создаётся только в статусе draft, '
+                f'reserved_cz или reserved_local.'
+            )
         }
 
     # 1. Проверка на дубликат в локальной БД.
@@ -2059,6 +2275,7 @@ def _generate_cz_uip(
         }
 
     created = []
+    uip = None
     try:
         with transaction.atomic():
             for info in lst:
@@ -2091,6 +2308,19 @@ def _generate_cz_uip(
                     )
                 else:
                     # === Обновляем существующий. ===
+                    uip = existing_uip
+                    if not UIP.is_transition_allowed(
+                            existing_uip.status,
+                            PartyStatusChoices.RESERVED_CZ,
+                    ):
+                        logger.warning(
+                            f'УИП {number} уже в статусе '
+                            f'{existing_uip.status}; генерация через ЧЗ '
+                            f'не меняет статус.'
+                        )
+                        created.append(number)
+                        continue
+
                     existing_uip.product_sku = sku
                     existing_uip.production_date = production_date
                     # reservation_date не перезаписываем, заполняем только если пуст.
@@ -2121,7 +2351,7 @@ def _generate_cz_uip(
                 if len(created) == 1
                 else ', '.join(created),
             ),
-            'uuid_uip': str(uip.id),
+            'uuid_uip': str(uip.id) if uip else None,
             'uuid_task': str(uuid7()),
             'message': f'Сгенерировано УИП через ЧЗ: {len(created)} шт.',
         }

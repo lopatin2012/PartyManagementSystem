@@ -9,6 +9,27 @@ from app_cz.models import CISCode, CISCodeArchive
 from app_uip.models import UIP, PartyStatusChoices
 
 
+class _UIPStatusFlagsMixin:
+    """
+    Флаги is_registered/is_reserved с возможностью переопределить их
+    результатом проверки в ЧЗ (context['status_flags'][number]).
+    """
+
+    def _get_flag(self, obj, flag: str) -> bool:
+        flags = (self.context.get('status_flags') or {}).get(obj.number) or {}
+        if flag in flags:
+            return bool(flags[flag])
+        return bool(getattr(obj, flag))
+
+    @extend_schema_field(serializers.BooleanField)
+    def get_is_registered(self, obj):
+        return self._get_flag(obj, 'is_registered')
+
+    @extend_schema_field(serializers.BooleanField)
+    def get_is_reserved(self, obj):
+        return self._get_flag(obj, 'is_reserved')
+
+
 class UIPStatusSerializer(serializers.ModelSerializer):
     """Сериализатор для статуса одного УИП."""
     is_active = serializers.SerializerMethodField()
@@ -45,6 +66,19 @@ class UIPStatusSerializer(serializers.ModelSerializer):
         return None
 
 
+class UIPStatusV2Serializer(_UIPStatusFlagsMixin, UIPStatusSerializer):
+    """Статус УИП (v2): дополнительно is_registered и is_reserved."""
+
+    is_registered = serializers.SerializerMethodField()
+    is_reserved = serializers.SerializerMethodField()
+
+    class Meta(UIPStatusSerializer.Meta):
+        fields = UIPStatusSerializer.Meta.fields + [
+            'is_registered',
+            'is_reserved',
+        ]
+
+
 class UIPBatchStatusSerializer(serializers.Serializer):
     """Сериализатор для проверки списка УИП."""
     numbers = serializers.ListField(
@@ -61,6 +95,14 @@ class UIPBatchResultSerializer(serializers.Serializer):
     found = serializers.IntegerField()
     not_found = serializers.ListField(child=serializers.CharField())
     details = UIPStatusSerializer(many=True)
+
+
+class UIPBatchResultV2Serializer(serializers.Serializer):
+    """Результат пакетной проверки списка УИП (v2)."""
+    total = serializers.IntegerField()
+    found = serializers.IntegerField()
+    not_found = serializers.ListField(child=serializers.CharField())
+    details = UIPStatusV2Serializer(many=True)
 
 
 class UIPActiveListSerializer(serializers.ModelSerializer):
@@ -83,6 +125,19 @@ class UIPActiveListSerializer(serializers.ModelSerializer):
             'produced_quantity',
             'production_date',
             'reservation_date'
+        ]
+
+
+class UIPActiveListV2Serializer(_UIPStatusFlagsMixin, UIPActiveListSerializer):
+    """Список УИП (v2): дополнительно is_registered и is_reserved."""
+
+    is_registered = serializers.SerializerMethodField()
+    is_reserved = serializers.SerializerMethodField()
+
+    class Meta(UIPActiveListSerializer.Meta):
+        fields = UIPActiveListSerializer.Meta.fields + [
+            'is_registered',
+            'is_reserved',
         ]
 
 

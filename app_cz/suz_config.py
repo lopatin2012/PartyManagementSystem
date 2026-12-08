@@ -53,6 +53,8 @@ class SUZUrls:
         self.generation_party = f"{self.DOMAIN_TRUE_API}/api/v3/true-api/party-numbers/generate"
         self.reservation_party = f"{self.DOMAIN_TRUE_API}/api/v3/true-api/party-numbers/reserve"
         self.get_all_reserved_party = f"{self.DOMAIN_TRUE_API}/api/v3/true-api/party-numbers/list"
+        # Проверка выпущенных партий (появилась в True API v648.0).
+        self.check_party_numbers = f"{self.DOMAIN_TRUE_API}/api/v3/true-api/party-numbers/check"
 
         # --- Эндпоинты для получения клиентского токена (markirovka / markirovka.sandbox) ---
         self.auth_key = f"{self.true_api}/auth/key"
