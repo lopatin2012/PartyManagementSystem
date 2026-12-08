@@ -1177,6 +1177,12 @@ class UIPStatusV2EndpointTests(TestCase):
             status=PartyStatusChoices.REGISTERED,
             production_date=timezone.now().date(),
         )
+        self.reserved_patcher = patch(
+            'app_uip.views.get_reserved_party_numbers',
+            return_value=set(),
+        )
+        self.mock_reserved = self.reserved_patcher.start()
+        self.addCleanup(self.reserved_patcher.stop)
 
     def test_registered_uip_returns_flag(self):
         with patch(
@@ -1194,13 +1200,16 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertTrue(data['is_registered'])
         self.assertFalse(data['is_reserved'])
         self.assertTrue(data['is_active'])
-        # registered/closed/archived не требуют запроса в ЧЗ.
+        # registered/closed/archived не требуют запроса в ЧЗ,
+        # но список резерва проверяется всегда.
         mock_check.assert_not_called()
+        self.mock_reserved.assert_called_once_with()
 
     def test_cz_error_uses_local_status_for_reserved(self):
         self.uip.change_status(
             PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
         )
+        self.mock_reserved.return_value = {self.NUMBER}
 
         with patch(
             'app_uip.views.check_registered_party_numbers',
@@ -1274,7 +1283,26 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertFalse(data['is_reserved'])
         mock_check.assert_not_called()
 
-    def test_reserved_flag_uses_local_status_by_default(self):
+    def test_reserved_uses_cz_reserve_list(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
+        )
+        self.mock_reserved.return_value = {self.NUMBER}
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: False},
+            },
+        ):
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['is_reserved'])
+        self.mock_reserved.assert_called_once_with()
+
+    def test_reserved_absent_from_cz_reserve_list(self):
         self.uip.change_status(
             PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
         )
@@ -1288,12 +1316,15 @@ class UIPStatusV2EndpointTests(TestCase):
         ):
             response = self.client.get(f'{self.URL}{self.NUMBER}/')
 
-        self.assertTrue(response.json()['is_reserved'])
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['is_reserved'])
+        self.mock_reserved.assert_called_once_with()
 
-    def test_reserved_flag_checks_cz_reserve_list(self):
+    def test_reserved_falls_back_to_local_when_cz_unavailable(self):
         self.uip.change_status(
             PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
         )
+        self.mock_reserved.return_value = None
 
         with patch(
             'app_uip.views.check_registered_party_numbers',
@@ -1301,17 +1332,11 @@ class UIPStatusV2EndpointTests(TestCase):
                 'is_error': False,
                 'registered': {self.NUMBER: False},
             },
-        ), patch(
-            'app_uip.views.get_reserved_party_numbers',
-            return_value=set(),
-        ) as mock_reserved:
-            response = self.client.get(
-                f'{self.URL}{self.NUMBER}/?is_reserved=true'
-            )
+        ):
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
 
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()['is_reserved'])
-        mock_reserved.assert_called_once_with()
+        self.assertTrue(response.json()['is_reserved'])
 
     def test_batch_returns_404_for_missing_or_inactive(self):
         UIP.objects.create(
@@ -1385,29 +1410,25 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertEqual(data['not_found'], [])
         self.assertEqual(data['found'], 2)
 
-    def test_batch_is_reserved_in_body_checks_cz(self):
+    def test_batch_checks_cz_reserve_list(self):
+        self.mock_reserved.return_value = {self.NUMBER}
+
         with patch(
             'app_uip.views.check_registered_party_numbers',
             return_value={
                 'is_error': False,
                 'registered': {self.NUMBER: True},
             },
-        ), patch(
-            'app_uip.views.get_reserved_party_numbers',
-            return_value={self.NUMBER},
-        ) as mock_reserved:
+        ):
             response = self.client.post(
                 f'{self.URL}batch/',
-                {
-                    'numbers': [self.NUMBER],
-                    'is_reserved': True,
-                },
+                {'numbers': [self.NUMBER]},
                 content_type='application/json',
             )
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()['details'][0]['is_reserved'])
-        mock_reserved.assert_called_once_with()
+        self.mock_reserved.assert_called_once_with()
 
     def test_active_list_returns_flags(self):
         with patch(
@@ -1420,8 +1441,9 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertEqual(data['count'], 1)
         self.assertTrue(data['result'][0]['is_registered'])
         self.assertFalse(data['result'][0]['is_reserved'])
-        # Список не должен ходить в ЧЗ на каждую страницу.
+        # Список не проверяет is_registered в ЧЗ, но резерв сверяет.
         mock_check.assert_not_called()
+        self.mock_reserved.assert_called_once_with()
 
     def test_active_list_queries_do_not_grow_with_rows(self):
         from django.db import connection
@@ -1444,20 +1466,15 @@ class UIPStatusV2EndpointTests(TestCase):
             len(one.captured_queries), len(many.captured_queries),
         )
 
-    def test_active_list_is_reserved_checks_cz_once(self):
+    def test_active_list_checks_cz_reserve_once(self):
         UIP.objects.create(
             product_sku=self.sku,
             number=self.DRAFT_NUMBER,
             status=PartyStatusChoices.RESERVED_LOCAL,
         )
+        self.mock_reserved.return_value = {self.DRAFT_NUMBER}
 
-        with patch(
-            'app_uip.views.get_reserved_party_numbers',
-            return_value={self.DRAFT_NUMBER},
-        ) as mock_reserved:
-            response = self.client.get(
-                f'{self.URL}active/?is_reserved=true'
-            )
+        response = self.client.get(f'{self.URL}active/')
 
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -1468,7 +1485,7 @@ class UIPStatusV2EndpointTests(TestCase):
         }
         self.assertFalse(flags[self.NUMBER])
         self.assertTrue(flags[self.DRAFT_NUMBER])
-        mock_reserved.assert_called_once_with()
+        self.mock_reserved.assert_called_once_with()
 
 
 

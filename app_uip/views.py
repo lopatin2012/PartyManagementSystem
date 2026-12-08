@@ -26,7 +26,6 @@ from app_uip.serializers import (
     UIPStatusSerializer,
     UIPStatusV2Serializer,
     UIPBatchStatusSerializer,
-    UIPBatchStatusV2Serializer,
     UIPActiveListSerializer,
     UIPActiveListV2Serializer,
     UIPBatchResultSerializer,
@@ -48,14 +47,14 @@ def _is_true_param(value) -> bool:
     return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
-def _build_status_flags(uips, *, check_cz: bool, check_reserved: bool) -> dict:
+def _build_status_flags(uips, *, check_cz: bool) -> dict:
     """
     Флаги is_registered/is_reserved для сериализаторов v2.
 
     is_registered: registered/closed/archived — true без запроса в ЧЗ;
     для остальных — результат проверки в ЧЗ, при недоступности — локальный
-    статус. is_reserved: список резерва ЧЗ, если запрошен; иначе локальный
-    статус (reserved_cz/reserved_local).
+    статус. is_reserved: всегда сверяется со списком резерва ЧЗ; если
+    список недоступен — локальный статус (reserved_cz/reserved_local).
     """
     uips = list(uips)
     numbers = [uip.number for uip in uips]
@@ -72,7 +71,7 @@ def _build_status_flags(uips, *, check_cz: bool, check_reserved: bool) -> dict:
         registered = result.get('registered') or {}
 
     reserved_numbers = None
-    if check_reserved and numbers:
+    if numbers:
         reserved_numbers = get_reserved_party_numbers()
 
     flags = {}
@@ -324,8 +323,8 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
 
     Дополнительно возвращает:
     * is_registered — партия выпущена (проверка в ЧЗ, локальный fallback);
-    * is_reserved — номер находится в резерве (локальный статус или
-      список резерва ЧЗ при is_reserved=true).
+    * is_reserved — номер находится в резерве (всегда сверяется со списком
+      резерва ЧЗ, при недоступности — локальный статус).
 
     Недействующий УИП (draft/deleted) и отсутствующий номер — HTTP 404.
 
@@ -341,15 +340,6 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         tags=['УИП'],
         operation_id='status_parties_v2_retrieve',
         summary='Статус одного УИП (v2)',
-        parameters=[
-            OpenApiParameter(
-                name='is_reserved',
-                type=OpenApiTypes.BOOL,
-                location=OpenApiParameter.QUERY,
-                description='Проверить номер в списке резерва ЧЗ '
-                            '(иначе is_reserved берётся из локального статуса)',
-            ),
-        ],
         responses={
             200: UIPStatusV2Serializer,
             404: UIPStatusV2Serializer,
@@ -372,13 +362,7 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
                 'detail': 'УИП не найден в системе',
             }, status=status.HTTP_404_NOT_FOUND)
 
-        flags = _build_status_flags(
-            [uip],
-            check_cz=True,
-            check_reserved=_is_true_param(
-                request.query_params.get('is_reserved')
-            ),
-        )
+        flags = _build_status_flags([uip], check_cz=True)
         serializer = UIPStatusV2Serializer(
             uip, context={'status_flags': flags}
         )
@@ -392,16 +376,7 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         tags=['УИП'],
         operation_id='status_parties_v2_batch',
         summary='Пакетная проверка статусов УИП (v2)',
-        parameters=[
-            OpenApiParameter(
-                name='is_reserved',
-                type=OpenApiTypes.BOOL,
-                location=OpenApiParameter.QUERY,
-                description='Проверить номера в списке резерва ЧЗ '
-                            '(можно передать и в теле запроса)',
-            ),
-        ],
-        request=UIPBatchStatusV2Serializer,
+        request=UIPBatchStatusSerializer,
         responses={
             200: UIPBatchResultV2Serializer,
             404: UIPBatchResultV2Serializer,
@@ -414,21 +389,16 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
 
         Тело запроса:
         {
-            "numbers": ["...", "..."],
-            "is_reserved": false
+            "numbers": ["...", "..."]
         }
         """
-        serializer = UIPBatchStatusV2Serializer(data=request.data)
+        serializer = UIPBatchStatusSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(
                 serializer.errors, status=status.HTTP_400_BAD_REQUEST
             )
 
         numbers = serializer.validated_data['numbers']
-        check_reserved = (
-            _is_true_param(request.query_params.get('is_reserved'))
-            or serializer.validated_data.get('is_reserved', False)
-        )
 
         found_uips = list(
             UIP.objects.filter(number__in=numbers).select_related(
@@ -438,11 +408,7 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         found_numbers = {uip.number for uip in found_uips}
         not_found_numbers = [n for n in numbers if n not in found_numbers]
 
-        flags = _build_status_flags(
-            found_uips,
-            check_cz=True,
-            check_reserved=check_reserved,
-        )
+        flags = _build_status_flags(found_uips, check_cz=True)
         details = UIPStatusV2Serializer(
             found_uips, many=True, context={'status_flags': flags}
         ).data
@@ -484,13 +450,6 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
             OpenApiParameter(name='production_date_to', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
             OpenApiParameter(name='reservation_date_from', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
             OpenApiParameter(name='reservation_date_to', type=OpenApiTypes.DATE, location=OpenApiParameter.QUERY),
-            OpenApiParameter(
-                name='is_reserved',
-                type=OpenApiTypes.BOOL,
-                location=OpenApiParameter.QUERY,
-                description='Проверить номера в списке резерва ЧЗ '
-                            '(иначе is_reserved берётся из локального статуса)',
-            ),
             OpenApiParameter(name='page', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY),
             OpenApiParameter(name='page_size', type=OpenApiTypes.INT, location=OpenApiParameter.QUERY),
         ],
@@ -504,6 +463,8 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         По умолчанию: зарезервированные УИП + зарегистрированные за
         последние 7 дней. is_registered в списке считается по локальному
         статусу, чтобы не делать запросы в ЧЗ на каждую страницу.
+        is_reserved всегда сверяется со списком резерва ЧЗ; при
+        недоступности списка используется локальный статус.
         """
         include_all = _is_true_param(
             request.query_params.get('include_all_statuses')
@@ -590,13 +551,7 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         paginator = Paginator(queryset, page_size)
         page_obj = paginator.get_page(request.query_params.get('page') or 1)
 
-        flags = _build_status_flags(
-            page_obj.object_list,
-            check_cz=False,
-            check_reserved=_is_true_param(
-                request.query_params.get('is_reserved')
-            ),
-        )
+        flags = _build_status_flags(page_obj.object_list, check_cz=False)
         serializer = UIPActiveListV2Serializer(
             page_obj.object_list,
             many=True,

@@ -89,16 +89,6 @@ class UIPBatchStatusSerializer(serializers.Serializer):
     )
 
 
-class UIPBatchStatusV2Serializer(UIPBatchStatusSerializer):
-    """Тело запроса пакетной проверки УИП (v2)."""
-
-    is_reserved = serializers.BooleanField(
-        required=False,
-        default=False,
-        help_text='Проверить также резервирование номеров в ЧЗ',
-    )
-
-
 class UIPBatchResultSerializer(serializers.Serializer):
     """Результат проверки списка УИП."""
     total = serializers.IntegerField()
