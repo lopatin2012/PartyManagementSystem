@@ -1184,6 +1184,9 @@ class UIPStatusV2EndpointTests(TestCase):
         self.mock_reserved = self.reserved_patcher.start()
         self.addCleanup(self.reserved_patcher.stop)
 
+        from django.core.cache import cache
+        cache.delete('uip_v2:cz_reserved_numbers')
+
     def test_registered_uip_returns_flag(self):
         with patch(
             'app_uip.views.check_registered_party_numbers',
@@ -1337,6 +1340,31 @@ class UIPStatusV2EndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()['is_reserved'])
+
+    def test_reserved_list_is_cached_between_requests(self):
+        self.mock_reserved.return_value = {self.NUMBER}
+
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.mock_reserved.assert_called_once_with()
+
+    @override_settings(UIP_V2_RESERVE_CACHE_TTL=0)
+    def test_zero_ttl_disables_reserved_cache(self):
+        self.mock_reserved.return_value = {self.NUMBER}
+
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertEqual(self.mock_reserved.call_count, 2)
+
+    def test_reserved_list_failure_is_negative_cached(self):
+        self.mock_reserved.return_value = None
+
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+        self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.mock_reserved.assert_called_once_with()
 
     def test_batch_returns_404_for_missing_or_inactive(self):
         UIP.objects.create(

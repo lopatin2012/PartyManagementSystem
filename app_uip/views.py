@@ -2,6 +2,8 @@
 
 from datetime import timedelta
 
+from django.conf import settings
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Q
@@ -42,9 +44,36 @@ from app_cz.services.party_service import (
 )
 
 
+_RESERVED_CACHE_KEY = 'uip_v2:cz_reserved_numbers'
+_RESERVED_CACHE_MISS = object()
+
+
 def _is_true_param(value) -> bool:
     """Разбор query-флага: true/1/yes/on."""
     return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _get_reserved_party_numbers_cached():
+    """
+    Список резерва ЧЗ для v2 с TTL-кэшем.
+
+    Кэш только у v2: задачам подтверждения снятия с резерва нужен свежий
+    список после каждого чанка отчётов, поэтому глобально его не кэшируем.
+    """
+    cached = cache.get(_RESERVED_CACHE_KEY, _RESERVED_CACHE_MISS)
+    if cached is not _RESERVED_CACHE_MISS:
+        return cached
+
+    reserved = get_reserved_party_numbers()
+    ttl = int(getattr(settings, 'UIP_V2_RESERVE_CACHE_TTL', 30) or 0)
+    if ttl > 0:
+        if reserved is None:
+            # Короткий negative cache: ЧЗ недоступен, не долбим его каждым
+            # запросом, но и не скрываем восстановление дольше 5 секунд.
+            cache.set(_RESERVED_CACHE_KEY, None, min(ttl, 5))
+        else:
+            cache.set(_RESERVED_CACHE_KEY, reserved, ttl)
+    return reserved
 
 
 def _build_status_flags(uips, *, check_cz: bool) -> dict:
@@ -72,7 +101,7 @@ def _build_status_flags(uips, *, check_cz: bool) -> dict:
 
     reserved_numbers = None
     if numbers:
-        reserved_numbers = get_reserved_party_numbers()
+        reserved_numbers = _get_reserved_party_numbers_cached()
 
     flags = {}
     for uip in uips:
