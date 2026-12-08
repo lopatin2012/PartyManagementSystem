@@ -1194,9 +1194,14 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertTrue(data['is_registered'])
         self.assertFalse(data['is_reserved'])
         self.assertTrue(data['is_active'])
-        mock_check.assert_called_once_with([self.NUMBER])
+        # registered/closed/archived не требуют запроса в ЧЗ.
+        mock_check.assert_not_called()
 
-    def test_cz_error_falls_back_to_local_status(self):
+    def test_cz_error_uses_local_status_for_reserved(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
+        )
+
         with patch(
             'app_uip.views.check_registered_party_numbers',
             return_value={'is_error': True, 'registered': {}},
@@ -1204,7 +1209,8 @@ class UIPStatusV2EndpointTests(TestCase):
             response = self.client.get(f'{self.URL}{self.NUMBER}/')
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()['is_registered'])
+        self.assertFalse(response.json()['is_registered'])
+        self.assertTrue(response.json()['is_reserved'])
 
     def test_closed_and_archived_are_registered(self):
         for status_value in (
@@ -1345,9 +1351,10 @@ class UIPStatusV2EndpointTests(TestCase):
         details = {item['number']: item for item in data['details']}
         self.assertFalse(details[self.DRAFT_NUMBER]['is_active'])
         self.assertEqual(mock_check.call_count, 1)
+        # registered в ЧЗ не проверяется, draft — проверяется.
         self.assertEqual(
             set(mock_check.call_args.args[0]),
-            {self.NUMBER, self.DRAFT_NUMBER},
+            {self.DRAFT_NUMBER},
         )
 
     def test_batch_inactive_uip_returns_404(self):
@@ -1415,6 +1422,27 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertFalse(data['result'][0]['is_reserved'])
         # Список не должен ходить в ЧЗ на каждую страницу.
         mock_check.assert_not_called()
+
+    def test_active_list_queries_do_not_grow_with_rows(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as one:
+            self.client.get(f'{self.URL}active/')
+
+        for i in range(2, 6):
+            UIP.objects.create(
+                product_sku=self.sku,
+                number=f'0460175102601926010150032000010{i}',
+                status=PartyStatusChoices.RESERVED_LOCAL,
+            )
+
+        with CaptureQueriesContext(connection) as many:
+            self.client.get(f'{self.URL}active/')
+
+        self.assertEqual(
+            len(one.captured_queries), len(many.captured_queries),
+        )
 
     def test_active_list_is_reserved_checks_cz_once(self):
         UIP.objects.create(

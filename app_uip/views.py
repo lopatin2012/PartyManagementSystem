@@ -52,16 +52,23 @@ def _build_status_flags(uips, *, check_cz: bool, check_reserved: bool) -> dict:
     """
     Флаги is_registered/is_reserved для сериализаторов v2.
 
-    is_registered: результат проверки в ЧЗ; если ЧЗ недоступен — локальный
-    статус (registered/closed/archived). is_reserved: список резерва ЧЗ,
-    если запрошен; иначе локальный статус (reserved_cz/reserved_local).
+    is_registered: registered/closed/archived — true без запроса в ЧЗ;
+    для остальных — результат проверки в ЧЗ, при недоступности — локальный
+    статус. is_reserved: список резерва ЧЗ, если запрошен; иначе локальный
+    статус (reserved_cz/reserved_local).
     """
     uips = list(uips)
     numbers = [uip.number for uip in uips]
 
+    # registered/closed/archived уже зарегистрированы по state machine,
+    # поэтому в ЧЗ по ним не ходим: это экономит внешние запросы.
+    numbers_to_check = [
+        uip.number for uip in uips if not uip.is_registered
+    ]
+
     registered = {}
-    if check_cz and numbers:
-        result = check_registered_party_numbers(numbers)
+    if check_cz and numbers_to_check:
+        result = check_registered_party_numbers(numbers_to_check)
         registered = result.get('registered') or {}
 
     reserved_numbers = None
