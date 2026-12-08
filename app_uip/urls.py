@@ -7,6 +7,7 @@ from app_uip import views
 
 router = DefaultRouter()
 router.register('api/v1/status_parties', views.UIPStatusViewSet, basename='api-v1-status-parties')
+router.register('api/v2/status_parties', views.UIPStatusV2ViewSet, basename='api-v2-status-parties')
 
 urlpatterns = [
     path('', include(router.urls)),

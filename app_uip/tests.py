@@ -962,6 +962,283 @@ class UIPActiveListEndpointTests(TestCase):
         )
 
 
+class UIPStatusV2EndpointTests(TestCase):
+    """Проверка GET/POST /uip/api/v2/status_parties/."""
+
+    NUMBER = '04601751026019260101500320000000'
+    DRAFT_NUMBER = '04601751026019260101500320000001'
+    MISSING_NUMBER = '04601751026019260101500320000002'
+    URL = '/uip/api/v2/status_parties/'
+
+    def setUp(self):
+        self.sku = create_product()
+        self.uip = UIP.objects.create(
+            product_sku=self.sku,
+            number=self.NUMBER,
+            status=PartyStatusChoices.REGISTERED,
+            production_date=timezone.now().date(),
+        )
+
+    def test_registered_uip_returns_flag(self):
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: True},
+            },
+        ) as mock_check:
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['status'], 'registered')
+        self.assertTrue(data['is_registered'])
+        self.assertFalse(data['is_reserved'])
+        self.assertTrue(data['is_active'])
+        mock_check.assert_called_once_with([self.NUMBER])
+
+    def test_cz_error_falls_back_to_local_status(self):
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={'is_error': True, 'registered': {}},
+        ):
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['is_registered'])
+
+    def test_closed_and_archived_are_registered(self):
+        for status_value in (
+            PartyStatusChoices.CLOSED,
+            PartyStatusChoices.ARCHIVED,
+        ):
+            self.uip.status = status_value
+            self.uip.save(update_fields=['status'])
+
+            with patch(
+                'app_uip.views.check_registered_party_numbers',
+                return_value={
+                    'is_error': False,
+                    'registered': {self.NUMBER: False},
+                },
+            ):
+                response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertEqual(data['status'], status_value.value)
+            self.assertTrue(
+                data['is_registered'],
+                msg=f'{status_value.value} должен считаться зарегистрированным',
+            )
+
+    def test_draft_returns_404_with_status(self):
+        self.uip.status = PartyStatusChoices.DRAFT
+        self.uip.save(update_fields=['status'])
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: False},
+            },
+        ):
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertEqual(response.status_code, 404)
+        data = response.json()
+        self.assertEqual(data['status'], 'draft')
+        self.assertFalse(data['is_active'])
+        self.assertFalse(data['is_registered'])
+        self.assertFalse(data['is_reserved'])
+        self.assertTrue(data['detail'])
+
+    def test_missing_uip_returns_404(self):
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+        ) as mock_check:
+            response = self.client.get(
+                f'{self.URL}{self.MISSING_NUMBER}/'
+            )
+
+        self.assertEqual(response.status_code, 404)
+        data = response.json()
+        self.assertIsNone(data['status'])
+        self.assertFalse(data['is_registered'])
+        self.assertFalse(data['is_reserved'])
+        mock_check.assert_not_called()
+
+    def test_reserved_flag_uses_local_status_by_default(self):
+        self.uip.status = PartyStatusChoices.RESERVED_LOCAL
+        self.uip.save(update_fields=['status'])
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: False},
+            },
+        ):
+            response = self.client.get(f'{self.URL}{self.NUMBER}/')
+
+        self.assertTrue(response.json()['is_reserved'])
+
+    def test_reserved_flag_checks_cz_reserve_list(self):
+        self.uip.status = PartyStatusChoices.RESERVED_LOCAL
+        self.uip.save(update_fields=['status'])
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: False},
+            },
+        ), patch(
+            'app_uip.views.get_reserved_party_numbers',
+            return_value=set(),
+        ) as mock_reserved:
+            response = self.client.get(
+                f'{self.URL}{self.NUMBER}/?is_reserved=true'
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['is_reserved'])
+        mock_reserved.assert_called_once_with()
+
+    def test_batch_returns_404_for_missing_or_inactive(self):
+        UIP.objects.create(
+            product_sku=self.sku,
+            number=self.DRAFT_NUMBER,
+            status=PartyStatusChoices.DRAFT,
+        )
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {
+                    self.NUMBER: True,
+                    self.DRAFT_NUMBER: False,
+                },
+            },
+        ) as mock_check:
+            response = self.client.post(
+                f'{self.URL}batch/',
+                {
+                    'numbers': [
+                        self.NUMBER,
+                        self.DRAFT_NUMBER,
+                        self.MISSING_NUMBER,
+                    ],
+                },
+                content_type='application/json',
+            )
+
+        self.assertEqual(response.status_code, 404)
+        data = response.json()
+        self.assertEqual(data['total'], 3)
+        self.assertEqual(data['found'], 2)
+        self.assertEqual(data['not_found'], [self.MISSING_NUMBER])
+        self.assertEqual(len(data['details']), 2)
+        details = {item['number']: item for item in data['details']}
+        self.assertFalse(details[self.DRAFT_NUMBER]['is_active'])
+        self.assertEqual(mock_check.call_count, 1)
+        self.assertEqual(
+            set(mock_check.call_args.args[0]),
+            {self.NUMBER, self.DRAFT_NUMBER},
+        )
+
+    def test_batch_inactive_uip_returns_404(self):
+        UIP.objects.create(
+            product_sku=self.sku,
+            number=self.DRAFT_NUMBER,
+            status=PartyStatusChoices.DRAFT,
+        )
+
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {
+                    self.NUMBER: True,
+                    self.DRAFT_NUMBER: False,
+                },
+            },
+        ):
+            response = self.client.post(
+                f'{self.URL}batch/',
+                {'numbers': [self.NUMBER, self.DRAFT_NUMBER]},
+                content_type='application/json',
+            )
+
+        self.assertEqual(response.status_code, 404)
+        data = response.json()
+        self.assertEqual(data['not_found'], [])
+        self.assertEqual(data['found'], 2)
+
+    def test_batch_is_reserved_in_body_checks_cz(self):
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+            return_value={
+                'is_error': False,
+                'registered': {self.NUMBER: True},
+            },
+        ), patch(
+            'app_uip.views.get_reserved_party_numbers',
+            return_value={self.NUMBER},
+        ) as mock_reserved:
+            response = self.client.post(
+                f'{self.URL}batch/',
+                {
+                    'numbers': [self.NUMBER],
+                    'is_reserved': True,
+                },
+                content_type='application/json',
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['details'][0]['is_reserved'])
+        mock_reserved.assert_called_once_with()
+
+    def test_active_list_returns_flags(self):
+        with patch(
+            'app_uip.views.check_registered_party_numbers',
+        ) as mock_check:
+            response = self.client.get(f'{self.URL}active/')
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['count'], 1)
+        self.assertTrue(data['result'][0]['is_registered'])
+        self.assertFalse(data['result'][0]['is_reserved'])
+        # Список не должен ходить в ЧЗ на каждую страницу.
+        mock_check.assert_not_called()
+
+    def test_active_list_is_reserved_checks_cz_once(self):
+        UIP.objects.create(
+            product_sku=self.sku,
+            number=self.DRAFT_NUMBER,
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+
+        with patch(
+            'app_uip.views.get_reserved_party_numbers',
+            return_value={self.DRAFT_NUMBER},
+        ) as mock_reserved:
+            response = self.client.get(
+                f'{self.URL}active/?is_reserved=true'
+            )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['count'], 2)
+        flags = {
+            item['number']: item['is_reserved']
+            for item in data['result']
+        }
+        self.assertFalse(flags[self.NUMBER])
+        self.assertTrue(flags[self.DRAFT_NUMBER])
+        mock_reserved.assert_called_once_with()
 
 
 

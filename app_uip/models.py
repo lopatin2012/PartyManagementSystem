@@ -158,7 +158,12 @@ class UIP(UUIDModel):
 
     @property
     def is_registered(self) -> bool:
-        """УИП был зарегистрирован в ЧЗ."""
+        """
+        УИП был зарегистрирован в ЧЗ.
+
+        CLOSED возможен только после REGISTERED, ARCHIVED — только после
+        CLOSED, поэтому оба статуса тоже означают успешную регистрацию.
+        """
         return self.status in [
             PartyStatusChoices.REGISTERED,
             PartyStatusChoices.CLOSED,

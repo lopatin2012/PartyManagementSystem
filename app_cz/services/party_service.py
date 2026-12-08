@@ -966,6 +966,180 @@ def reserve_party_numbers_cz(
         }
 
 
+def _check_party_numbers_chunk(
+        party_numbers: list[str],
+        token: str,
+) -> dict:
+    """
+    Один запрос к True API `/party-numbers/check` (не более 50 номеров).
+
+    :return: {'is_error': bool, 'error_kind': str, 'message_error': str,
+              'registered': {number: bool}, 'details': {number: dict}}
+    """
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+    }
+    data = json.dumps(
+        {'partyNumbers': party_numbers},
+        separators=(',', ':'),
+        ensure_ascii=False,
+    )
+
+    try:
+        wait_suz_request('/api/v3/true-api/party-numbers/check')
+        response = external_http.post(
+            'cz',
+            SUZ.check_party_numbers,
+            headers=headers,
+            data=data,
+            timeout=15,
+        )
+    except requests.exceptions.RequestException as e:
+        logger.error(f'Сетевая ошибка при проверке партий в ЧЗ: {e}')
+        return {
+            'is_error': True,
+            'error_kind': 'network',
+            'message_error': f'Ошибка соединения с ЧЗ: {str(e)}',
+            'registered': {},
+            'details': {},
+        }
+
+    if response.status_code != 200:
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        detail = _extract_cz_error(body, response.status_code, response.text)
+        error_kind = 'cz'
+        if response.status_code == 401:
+            error_kind = 'token'
+        elif response.status_code == 403:
+            error_kind = 'access'
+        elif response.status_code == 429 or response.status_code >= 500:
+            error_kind = 'network'
+        log_message = (
+            f'Ошибка проверки партий в ЧЗ {response.status_code}: '
+            f'{response.text[:500]}'
+        )
+        if response.status_code == 404:
+            # Метод появился в API 648.0; до его включения работаем по
+            # локальному статусу и не засоряем журнал ошибками.
+            logger.info(log_message)
+        else:
+            logger.error(log_message)
+        return {
+            'is_error': True,
+            'error_kind': error_kind,
+            'message_error': detail,
+            'http_status': response.status_code,
+            'registered': {},
+            'details': {},
+        }
+
+    try:
+        body = response.json()
+    except ValueError:
+        return {
+            'is_error': True,
+            'error_kind': 'cz',
+            'message_error': 'ЧЗ вернул некорректный JSON при проверке партий.',
+            'registered': {},
+            'details': {},
+        }
+
+    registered = {}
+    details = {}
+    for item in body.get('partyNumberInfo', []) or []:
+        number = item.get('partyNumber')
+        if not number:
+            continue
+        details[number] = item
+        # Партия найдена среди выпущенных, если ЧЗ не вернул ошибку по номеру.
+        error_code = item.get('errorCode')
+        registered[number] = error_code in (None, '', 0, '0')
+
+    return {
+        'is_error': False,
+        'error_kind': '',
+        'message_error': 'Ошибки отсутствуют',
+        'registered': registered,
+        'details': details,
+    }
+
+
+def check_registered_party_numbers(party_numbers: list[str]) -> dict:
+    """
+    Проверяет, выпущены ли партии (есть ли сведения о нанесении кодов).
+
+    Использует метод True API `/api/v3/true-api/party-numbers/check`
+    (появился в версии API 648.0). Метод проверяет только выпущенные
+    партии, поэтому найденная партия считается зарегистрированной.
+
+    Номера проверяются пачками по 50; при ошибке одной пачки результаты
+    остальных сохраняются, а номер без результата вызывающий код может
+    проверить по локальному статусу.
+
+    :return: {'is_error': bool, 'error_kind': str, 'message_error': str,
+              'http_status': int | None, 'registered': {number: bool},
+              'details': {number: dict}}
+    """
+    numbers = list(dict.fromkeys(
+        str(number).strip()
+        for number in party_numbers
+        if str(number).strip()
+    ))
+    if not numbers:
+        return {
+            'is_error': True,
+            'error_kind': 'validation',
+            'message_error': 'Список партий пуст.',
+            'registered': {},
+            'details': {},
+        }
+
+    token_result = get_true_api_session_token()
+    token = token_result.get('token')
+    if not token:
+        result = _token_error_result(token_result)
+        result.update({'registered': {}, 'details': {}})
+        return result
+
+    registered = {}
+    details = {}
+    errors = []
+    for start in range(0, len(numbers), MAX_BATCH_SIZE):
+        chunk = numbers[start:start + MAX_BATCH_SIZE]
+        result = _check_party_numbers_chunk(chunk, token)
+        registered.update(result.get('registered') or {})
+        details.update(result.get('details') or {})
+        if result.get('is_error'):
+            errors.append(result)
+            # Без токена/доступа следующие пачки тоже не пройдут.
+            if result.get('error_kind') in ('token', 'access'):
+                break
+
+    if errors:
+        first = errors[0]
+        return {
+            'is_error': True,
+            'error_kind': first.get('error_kind', ''),
+            'message_error': first.get('message_error', ''),
+            'http_status': first.get('http_status'),
+            'registered': registered,
+            'details': details,
+        }
+
+    return {
+        'is_error': False,
+        'error_kind': '',
+        'message_error': 'Ошибки отсутствуют',
+        'registered': registered,
+        'details': details,
+    }
+
+
 def get_all_reserved_parties() -> dict:
     """
     Получает список всех зарезервированных партий со стороны ЧЗ.

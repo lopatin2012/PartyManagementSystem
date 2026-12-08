@@ -251,6 +251,11 @@ python manage.py test app_uip.tests.ReserveAccumulationTests.test_generate_count
 | `GET /uip/api/v1/search/?q=<запрос>` | Единый поиск по УИП или коду маркировки |
 | `GET /uip/api/v1/status_parties/{number}/` | Статус одного УИП |
 | `GET /uip/api/v1/status_parties/active/` | Список действующих УИП (фильтры: `search`, `gtin`, `product_article`, даты; пагинация `page`/`page_size`) |
+| `GET /uip/api/v2/status_parties/{number}/` | Статус одного УИП (v2): дополнительно `is_registered`, `is_reserved` |
+| `POST /uip/api/v2/status_parties/batch/` | Пакетная проверка УИП (v2), до 100 номеров |
+| `GET /uip/api/v2/status_parties/active/` | Список действующих УИП (v2) с `is_registered` и `is_reserved` |
+
+Методы v2 возвращают текущий статус строкой `status` и признак регистрации `is_registered`. Для статусов `registered`, `closed` и `archived` он всегда `true`: закрытие возможно только после регистрации, а архивация — только после закрытия. Для остальных статусов признак проверяется методом ЧЗ `/party-numbers/check`, при недоступности — по локальному статусу. Признак `is_reserved` по умолчанию берётся из локального статуса, а с `?is_reserved=true` сверяется со списком резерва ЧЗ (в пакетном методе флаг можно передать и в теле запроса). HTTP 404 возвращается, если номер не найден или УИП недействующий (`draft`, `deleted`), как в v1; тело ответа при этом содержит статус и флаги. В списке `active` `is_registered` считается по локальному статусу, чтобы не обращаться в ЧЗ на каждую страницу.
 
 Параметры поиска: `q` (обязательный), `type` (`code`/`uip` — принудительно задать тип), `page`, `page_size` (по умолчанию 25, максимум 100).
 
