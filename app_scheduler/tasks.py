@@ -157,6 +157,8 @@ def cleanup_expired_reserved_uips_task() -> dict:
     was_desync = {
         uip_id: is_desync for uip_id, _, is_desync in expired_uips
     }
+    for status in set(old_statuses.values()):
+        UIP.validate_transition(status, PartyStatusChoices.DELETED)
 
     # 3. Обновление статусов: удалённый УИП не должен оставаться в рассинхроне.
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
@@ -253,6 +255,8 @@ def close_unused_registered_uips_task() -> dict:
     # 2. Собираем данные для логов.
     uip_ids = [uip_id for uip_id, _ in unused_uips]
     old_statuses = {uip_id: status for uip_id, status in unused_uips}
+    for status in set(old_statuses.values()):
+        UIP.validate_transition(status, PartyStatusChoices.CLOSED)
 
     # 3. Обновление статусов.
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
@@ -314,6 +318,8 @@ def archive_stale_closed_uips_task() -> dict:
     # 2. Собираем данные для логов.
     uip_ids = [uip_id for uip_id, _ in stale_uips]
     old_statuses = {uip_id: status for uip_id, status in stale_uips}
+    for status in set(old_statuses.values()):
+        UIP.validate_transition(status, PartyStatusChoices.ARCHIVED)
 
     # 3. Bulk-update статусов.
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
@@ -380,6 +386,8 @@ def cleanup_stale_drafts_task() -> dict:
     was_desync = {
         uip_id: is_desync for uip_id, _, is_desync in stale_drafts
     }
+    for status in set(old_statuses.values()):
+        UIP.validate_transition(status, PartyStatusChoices.DELETED)
 
     updated_count = UIP.objects.filter(id__in=uip_ids).update(
         status=PartyStatusChoices.DELETED,

@@ -37,6 +37,7 @@ from app_uip.models import (
     ProductionParty,
     PartyStatusChoices,
     UIPStatusLog,
+    UIPStatusTransitionError,
 )
 from app_uip.serializers import (
     UIPReserveItemSerializer,
@@ -962,6 +963,204 @@ class UIPActiveListEndpointTests(TestCase):
         )
 
 
+class UIPStateMachineTests(TestCase):
+    """Проверка допустимых переходов статусов УИП."""
+
+    def setUp(self):
+        self.sku = create_product()
+        self.uip = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.DRAFT,
+        )
+
+    def test_allowed_lifecycle_chain(self):
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        ))
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.REGISTERED, source='test',
+        ))
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.CLOSED, source='test',
+        ))
+        self.assertIsNotNone(self.uip.closed_at)
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.ARCHIVED, source='test',
+        ))
+        self.assertIsNotNone(self.uip.archived_at)
+        self.assertEqual(self.uip.status, PartyStatusChoices.ARCHIVED)
+
+    def test_skip_closed_from_draft_is_forbidden(self):
+        with self.assertRaises(UIPStatusTransitionError):
+            self.uip.change_status(
+                PartyStatusChoices.CLOSED, source='test',
+            )
+
+    def test_registered_cannot_be_downgraded(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        )
+        self.uip.change_status(
+            PartyStatusChoices.REGISTERED, source='test',
+        )
+
+        with self.assertRaises(UIPStatusTransitionError):
+            self.uip.change_status(
+                PartyStatusChoices.RESERVED_LOCAL, source='test',
+            )
+
+    def test_archived_is_terminal(self):
+        archived = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000001',
+            status=PartyStatusChoices.ARCHIVED,
+        )
+
+        with self.assertRaises(UIPStatusTransitionError):
+            archived.change_status(
+                PartyStatusChoices.REGISTERED, source='test',
+            )
+
+    def test_deleted_can_be_reserved_again(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        )
+        self.uip.change_status(
+            PartyStatusChoices.DELETED, source='test',
+        )
+
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        ))
+        self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
+
+    def test_force_allows_correction_and_logs_it(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        )
+        self.uip.change_status(
+            PartyStatusChoices.REGISTERED, source='test',
+        )
+
+        self.assertTrue(self.uip.change_status(
+            PartyStatusChoices.DRAFT,
+            source='test',
+            note='Возврат в черновик',
+            force=True,
+        ))
+        log = UIPStatusLog.objects.filter(
+            uip=self.uip, to_status=PartyStatusChoices.DRAFT,
+        ).latest('created_at')
+        self.assertIn('принудительный переход', log.note)
+
+    def test_direct_status_save_is_blocked(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        )
+        self.uip.change_status(
+            PartyStatusChoices.REGISTERED, source='test',
+        )
+        self.uip.status = PartyStatusChoices.DRAFT
+
+        with self.assertRaises(UIPStatusTransitionError):
+            self.uip.save(update_fields=['status'])
+
+    def test_unsaved_status_change_cannot_bypass_transition(self):
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test',
+        )
+        self.uip.change_status(
+            PartyStatusChoices.REGISTERED, source='test',
+        )
+        self.uip.status = PartyStatusChoices.DRAFT
+
+        with self.assertRaises(UIPStatusTransitionError):
+            self.uip.change_status(
+                PartyStatusChoices.RESERVED_LOCAL, source='test',
+            )
+
+    def test_same_status_is_noop(self):
+        self.assertFalse(self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test',
+        ))
+
+
+class UIPAdminFormTests(TestCase):
+    """Админка не должна обходить state machine."""
+
+    def setUp(self):
+        self.sku = create_product()
+        self.uip = UIP.objects.create(
+            product_sku=self.sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.DRAFT,
+        )
+
+    def _data(self, status):
+        return {
+            'product_sku': str(self.sku.pk),
+            'number': self.uip.number,
+            'status': status,
+            'planned_quantity': 0,
+            'produced_quantity': 0,
+            'description': '',
+            'is_desync': False,
+            'registration_code': '',
+            'production_date': '',
+            'reservation_date': '',
+            'closed_at': '',
+            'archived_at': '',
+        }
+
+    def test_invalid_transition_is_rejected(self):
+        from app_uip.admin import UIPAdminForm
+
+        form = UIPAdminForm(
+            instance=self.uip,
+            data=self._data(PartyStatusChoices.CLOSED),
+        )
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('status', form.errors)
+
+    def test_valid_transition_is_accepted(self):
+        from app_uip.admin import UIPAdminForm
+
+        form = UIPAdminForm(
+            instance=self.uip,
+            data=self._data(PartyStatusChoices.RESERVED_LOCAL),
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_new_uip_cannot_start_in_terminal_status(self):
+        from app_uip.admin import UIPAdminForm
+
+        new_uip = UIP(
+            product_sku=self.sku,
+            number='04601751026019260101500320000001',
+            status=PartyStatusChoices.REGISTERED,
+        )
+        form = UIPAdminForm(instance=new_uip, data={
+            'product_sku': str(self.sku.pk),
+            'number': new_uip.number,
+            'status': PartyStatusChoices.REGISTERED,
+            'planned_quantity': 0,
+            'produced_quantity': 0,
+            'description': '',
+            'is_desync': False,
+            'registration_code': '',
+            'production_date': '',
+            'reservation_date': '',
+            'closed_at': '',
+            'archived_at': '',
+        })
+
+        self.assertFalse(form.is_valid())
+        self.assertIn('status', form.errors)
+
+
 class UIPStatusV2EndpointTests(TestCase):
     """Проверка GET/POST /uip/api/v2/status_parties/."""
 
@@ -1033,8 +1232,9 @@ class UIPStatusV2EndpointTests(TestCase):
             )
 
     def test_draft_returns_404_with_status(self):
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         with patch(
             'app_uip.views.check_registered_party_numbers',
@@ -1069,8 +1269,9 @@ class UIPStatusV2EndpointTests(TestCase):
         mock_check.assert_not_called()
 
     def test_reserved_flag_uses_local_status_by_default(self):
-        self.uip.status = PartyStatusChoices.RESERVED_LOCAL
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
+        )
 
         with patch(
             'app_uip.views.check_registered_party_numbers',
@@ -1084,8 +1285,9 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertTrue(response.json()['is_reserved'])
 
     def test_reserved_flag_checks_cz_reserve_list(self):
-        self.uip.status = PartyStatusChoices.RESERVED_LOCAL
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.RESERVED_LOCAL, source='test', force=True,
+        )
 
         with patch(
             'app_uip.views.check_registered_party_numbers',

@@ -379,11 +379,17 @@ def check_uip_in_cz(
         uip.save(update_fields=[
             'reservation_date', 'is_desync', 'description', 'updated_at',
         ])
+        # Ручная проверка в ЧЗ может исправлять ошибочный терминальный
+        # статус (номер оказался свободен) — это осознанный force-переход,
+        # который фиксируется в истории статусов.
         uip.change_status(
             PartyStatusChoices.RESERVED_LOCAL,
             source=source,
             note='Проверка в ЧЗ: номер зарезервирован повторно',
             changed_by=changed_by,
+            force=not UIP.is_transition_allowed(
+                uip.status, PartyStatusChoices.RESERVED_LOCAL,
+            ),
         )
         return {
             'is_error': False,

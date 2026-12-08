@@ -45,6 +45,10 @@ class ProductionPartySyncStatusChoices(models.TextChoices):
     ERROR = 'error', 'Ошибка синхронизации'
 
 
+class UIPStatusTransitionError(ValueError):
+    """Недопустимый переход статуса УИП."""
+
+
 # Уникальный Идентификатор Партии.
 class UIP(UUIDModel):
     """УИП — резервирование в Честном Знаке."""
@@ -57,6 +61,49 @@ class UIP(UUIDModel):
         PartyStatusChoices.CLOSED,
         PartyStatusChoices.ARCHIVED,
     ]
+
+    # Статусы, с которыми можно создать УИП.
+    INITIAL_STATUSES = {
+        PartyStatusChoices.DRAFT,
+        PartyStatusChoices.RESERVED_CZ,
+        PartyStatusChoices.RESERVED_LOCAL,
+    }
+
+    # Разрешённые переходы статусов (state machine).
+    #
+    # draft -> registered разрешён, потому что регистрация может быть
+    # подтверждена кодом ЧЗ или отказом ЧЗ в резерве без промежуточного
+    # reserved_*. Обратные переходы из registered/closed/archived не
+    # разрешены; для ручных исправлений у `change_status` есть force=True.
+    ALLOWED_TRANSITIONS = {
+        PartyStatusChoices.DRAFT: {
+            PartyStatusChoices.RESERVED_CZ,
+            PartyStatusChoices.RESERVED_LOCAL,
+            PartyStatusChoices.REGISTERED,
+            PartyStatusChoices.DELETED,
+        },
+        PartyStatusChoices.RESERVED_CZ: {
+            PartyStatusChoices.RESERVED_LOCAL,
+            PartyStatusChoices.REGISTERED,
+            PartyStatusChoices.DELETED,
+        },
+        PartyStatusChoices.RESERVED_LOCAL: {
+            PartyStatusChoices.RESERVED_CZ,
+            PartyStatusChoices.REGISTERED,
+            PartyStatusChoices.DELETED,
+        },
+        PartyStatusChoices.REGISTERED: {
+            PartyStatusChoices.CLOSED,
+        },
+        PartyStatusChoices.CLOSED: {
+            PartyStatusChoices.ARCHIVED,
+        },
+        PartyStatusChoices.DELETED: {
+            PartyStatusChoices.RESERVED_CZ,
+            PartyStatusChoices.RESERVED_LOCAL,
+        },
+        PartyStatusChoices.ARCHIVED: set(),
+    }
 
     # Связи.
     product_sku = models.ForeignKey(
@@ -140,8 +187,87 @@ class UIP(UUIDModel):
             models.Index(fields=['number'])
         ]
 
+    # Статус, который был загружен из БД. Нужен для проверки перехода
+    # в save(), если статус меняют напрямую, а не через change_status().
+    _loaded_status = None
+    _allow_status_transition = False
+
     def __str__(self) -> str:
         return f'{self.number} ({self.get_status_display()})'
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        instance._loaded_status = instance.status
+        return instance
+
+    def refresh_from_db(self, *args, **kwargs):
+        fields = kwargs.get('fields')
+        super().refresh_from_db(*args, **kwargs)
+        if fields is None or 'status' in fields:
+            self._loaded_status = self.status
+
+    @classmethod
+    def is_transition_allowed(cls, from_status, to_status) -> bool:
+        """Разрешён ли переход статуса (для новых УИП from_status=None)."""
+        if from_status == to_status:
+            return True
+        if from_status is None:
+            return to_status in cls.INITIAL_STATUSES
+        return to_status in cls.ALLOWED_TRANSITIONS.get(from_status, set())
+
+    @classmethod
+    def validate_transition(cls, from_status, to_status) -> None:
+        """Поднимает UIPStatusTransitionError для недопустимого перехода."""
+        if not cls.is_transition_allowed(from_status, to_status):
+            raise UIPStatusTransitionError(
+                f'Недопустимый переход статуса УИП: '
+                f'{from_status} -> {to_status}'
+            )
+
+    def save(self, *args, **kwargs):
+        """
+        Страховка от прямой смены статуса мимо change_status().
+
+        Bulk-update (QuerySet.update) Django обходит этот метод, поэтому
+        задачи жизненного цикла отдельно фильтруют допустимые исходные
+        статусы. Здесь закрыты обычные save() из админки и сервисов.
+        """
+        update_fields = kwargs.get('update_fields')
+        status_saved = update_fields is None or 'status' in update_fields
+
+        if (
+                status_saved
+                and self._loaded_status is not None
+                and self.status != self._loaded_status
+                and not self._allow_status_transition
+                and not self.is_transition_allowed(
+                    self._loaded_status, self.status
+                )
+        ):
+            raise UIPStatusTransitionError(
+                f'Недопустимый переход статуса УИП '
+                f'{self.number or self.pk}: '
+                f'{self._loaded_status} -> {self.status}'
+            )
+
+        super().save(*args, **kwargs)
+        if status_saved:
+            self._loaded_status = self.status
+
+    def apply_status_dates(self, new_status):
+        """Проставляет/очищает closed_at и archived_at при смене статуса."""
+        if new_status == PartyStatusChoices.CLOSED:
+            if not self.closed_at:
+                self.closed_at = timezone.now()
+            return
+        if new_status == PartyStatusChoices.ARCHIVED:
+            if not self.archived_at:
+                self.archived_at = timezone.now()
+            return
+
+        self.closed_at = None
+        self.archived_at = None
 
     @property
     def can_be_deleted(self) -> bool:
@@ -175,30 +301,66 @@ class UIP(UUIDModel):
         """GTIN — первые 14 символов номера УИП."""
         return self.number[:14] if self.number else ''
 
-    def change_status(self, new_status: str, source: str, note: str = '', changed_by=None) -> bool:
+    def change_status(
+            self,
+            new_status: str,
+            source: str,
+            note: str = '',
+            changed_by=None,
+            force: bool = False,
+    ) -> bool:
         """
         Централизованная смена статуса УИП с записью в историю.
-        Все изменения статуса в коде делать через этот метод.
+
+        Переход проверяется по ALLOWED_TRANSITIONS. force=True разрешён
+        только для осознанных ручных исправлений (например, возврат в
+        черновик ошибочно зарегистрированного УИП) и фиксируется в истории.
 
         :param new_status: Новый статус (из PartyStatusChoices).
         :param source: Источник изменения ('admin', 'sync', 'api', 'service'...).
         :param note: Читаемый комментарий.
         :param changed_by: Пользователь-инициатор при наличии.
+        :param force: Разрешить недопустимый переход (ручная коррекция).
         :return: True, если статус изменился, иначе False.
+        :raises UIPStatusTransitionError: если переход не разрешён.
         """
+        if new_status not in PartyStatusChoices.values:
+            raise ValueError(f'Неизвестный статус УИП: {new_status}')
+
+        # Источник перехода — статус, сохранённый в БД. Если статус уже
+        # поменяли в памяти напрямую, отбрасываем это изменение, чтобы
+        # нельзя было обойти проверку через промежуточное значение.
+        from_status = (
+            self._loaded_status
+            if self._loaded_status is not None
+            else self.status
+        )
+        if from_status != self.status:
+            self.status = from_status
+
         if self.status == new_status:
             return False
 
-        from_status = self.status
+        if not force and not self.is_transition_allowed(
+                self.status, new_status):
+            raise UIPStatusTransitionError(
+                f'Недопустимый переход статуса УИП '
+                f'{self.number or self.pk}: {self.status} -> {new_status}'
+            )
 
-        # Автоматические даты для служебных переходов.
-        if new_status == PartyStatusChoices.CLOSED and not self.closed_at:
-            self.closed_at = timezone.now()
-        elif new_status == PartyStatusChoices.ARCHIVED and not self.archived_at:
-            self.archived_at = timezone.now()
+        if force:
+            note = f'{note} [принудительный переход]'.strip()
 
+        self.apply_status_dates(new_status)
         self.status = new_status
-        self.save()
+
+        # Переход уже проверен этим методом; save() не должен проверять
+        # его повторно (особенно при force=True).
+        self._allow_status_transition = True
+        try:
+            self.save()
+        finally:
+            self._allow_status_transition = False
 
         UIPStatusLog.objects.create(
             uip=self,

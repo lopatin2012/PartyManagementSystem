@@ -4016,6 +4016,20 @@ class GenerateExistingUipReserveTests(TestCase):
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertEqual(uip.reservation_date, old_date)
 
+    def test_terminal_target_status_is_rejected(self):
+        result = party_service.generate_uip(
+            self.sku,
+            self.production_date,
+            'local',
+            target_status=PartyStatusChoices.REGISTERED,
+            skip_cz=True,
+            is_external_service=True,
+        )
+
+        self.assertTrue(result['is_error'])
+        self.assertIn('Недопустимый начальный статус', result['message'])
+        self.assertFalse(UIP.objects.filter(number=self.number).exists())
+
     def test_draft_without_request_stays_draft(self):
         uip = self._uip(PartyStatusChoices.DRAFT)
 
@@ -4275,8 +4289,9 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_draft_in_cz_reserve_becomes_reserved(self):
         """Черновик, числящийся в резерве ЧЗ, становится reserved_local."""
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         response = self._failed_reserve({self.uip.number})
 
@@ -4288,8 +4303,9 @@ class CheckUipCzEndpointTests(TestCase):
         self.assertFalse(self.uip.is_desync)
 
     def test_draft_not_in_cz_reserve_becomes_registered(self):
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
 
         response = self._failed_reserve(set())
 
@@ -4302,8 +4318,9 @@ class CheckUipCzEndpointTests(TestCase):
 
     def test_draft_with_applied_code_becomes_registered(self):
         """Черновик с нанесённым (В обороте) кодом → registered."""
-        self.uip.status = PartyStatusChoices.DRAFT
-        self.uip.save(update_fields=['status'])
+        self.uip.change_status(
+            PartyStatusChoices.DRAFT, source='test', force=True,
+        )
         party = ProductionParty.objects.create(
             uip=self.uip, production_party='1', external_number_task='task-1',
         )

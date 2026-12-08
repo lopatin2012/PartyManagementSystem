@@ -431,3 +431,127 @@ class CleanupStaleDraftsTests(TestCase):
         self.assertEqual(result['deleted'], 0)
         stale.refresh_from_db()
         self.assertEqual(stale.status, PartyStatusChoices.DRAFT)
+
+
+class LifecycleStatusTasksTests(TestCase):
+    """Задачи закрытия/архивации соблюдают состояние и пишут историю."""
+
+    def setUp(self):
+        from app_factory.models import (
+            CardStateChoices,
+            Product,
+            ProductGroupChoices,
+            ProductSKU,
+            StateConditionChoices,
+        )
+
+        product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Тестовый продукт',
+            shelf_life_in_days=14,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+        )
+        self.sku = ProductSKU.objects.create(
+            product=product, article='50032',
+        )
+        self.today = timezone.now().date()
+
+    def _uip(self, status, number):
+        from app_uip.models import UIP
+
+        return UIP.objects.create(
+            product_sku=self.sku,
+            number=number,
+            status=status,
+            production_date=self.today,
+        )
+
+    def _log(self, uip, to_status, days_ago):
+        from app_uip.models import UIPStatusLog
+
+        log = UIPStatusLog.objects.create(
+            uip=uip,
+            from_status=None,
+            to_status=to_status,
+            source='test',
+            note='test',
+        )
+        UIPStatusLog.objects.filter(pk=log.pk).update(
+            created_at=timezone.now() - timedelta(days=days_ago)
+        )
+        return log
+
+    def test_registered_without_parties_closes_after_15_days(self):
+        from app_scheduler.tasks import close_unused_registered_uips_task
+        from app_uip.models import PartyStatusChoices, UIPStatusLog
+
+        old = self._uip(
+            PartyStatusChoices.REGISTERED,
+            '04601751026019260101500320000101',
+        )
+        self._log(old, PartyStatusChoices.REGISTERED, 16)
+
+        fresh = self._uip(
+            PartyStatusChoices.REGISTERED,
+            '04601751026019260101500320000102',
+        )
+        self._log(fresh, PartyStatusChoices.REGISTERED, 5)
+
+        draft = self._uip(
+            PartyStatusChoices.DRAFT,
+            '04601751026019260101500320000103',
+        )
+        self._log(draft, PartyStatusChoices.REGISTERED, 60)
+
+        result = close_unused_registered_uips_task.func()
+
+        self.assertEqual(result['closed'], 1)
+        old.refresh_from_db()
+        fresh.refresh_from_db()
+        draft.refresh_from_db()
+        self.assertEqual(old.status, PartyStatusChoices.CLOSED)
+        self.assertIsNotNone(old.closed_at)
+        self.assertEqual(fresh.status, PartyStatusChoices.REGISTERED)
+        self.assertEqual(draft.status, PartyStatusChoices.DRAFT)
+        log = UIPStatusLog.objects.get(
+            uip=old, to_status=PartyStatusChoices.CLOSED,
+        )
+        self.assertEqual(log.from_status, PartyStatusChoices.REGISTERED)
+
+    def test_closed_archives_after_30_days(self):
+        from app_scheduler.tasks import archive_stale_closed_uips_task
+        from app_uip.models import PartyStatusChoices, UIPStatusLog
+
+        old = self._uip(
+            PartyStatusChoices.CLOSED,
+            '04601751026019260101500320000201',
+        )
+        self._log(old, PartyStatusChoices.CLOSED, 31)
+
+        fresh = self._uip(
+            PartyStatusChoices.CLOSED,
+            '04601751026019260101500320000202',
+        )
+        self._log(fresh, PartyStatusChoices.CLOSED, 10)
+
+        registered = self._uip(
+            PartyStatusChoices.REGISTERED,
+            '04601751026019260101500320000203',
+        )
+        self._log(registered, PartyStatusChoices.CLOSED, 60)
+
+        result = archive_stale_closed_uips_task.func()
+
+        self.assertEqual(result['archived'], 1)
+        old.refresh_from_db()
+        fresh.refresh_from_db()
+        registered.refresh_from_db()
+        self.assertEqual(old.status, PartyStatusChoices.ARCHIVED)
+        self.assertIsNotNone(old.archived_at)
+        self.assertEqual(fresh.status, PartyStatusChoices.CLOSED)
+        self.assertEqual(registered.status, PartyStatusChoices.REGISTERED)
+        log = UIPStatusLog.objects.get(
+            uip=old, to_status=PartyStatusChoices.ARCHIVED,
+        )
+        self.assertEqual(log.from_status, PartyStatusChoices.CLOSED)
