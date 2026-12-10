@@ -1900,6 +1900,37 @@ class GenerateUipTypeSyncTests(TestCase):
         # 15.01.2026: ГГ(26) + ISO-неделя(03) + день недели(4) + «00».
         self.assertTrue(number.endswith('-2603400'))
 
+    def test_natura_01_valid_five_digit_party_ok(self):
+        self.sku.type_formation_uip = TypeFormationUIP.natura_01.value
+        self.sku.save(update_fields=['type_formation_uip'])
+
+        response = self._post(int(self.sku.type_formation_uip), party='26357')
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        number = response.json()['number']
+        self.assertEqual(len(number), 32)
+        self.assertTrue(number.endswith('-2635701'))
+
+    def test_natura_02_valid_five_digit_party_ok(self):
+        self.sku.type_formation_uip = TypeFormationUIP.natura_02.value
+        self.sku.save(update_fields=['type_formation_uip'])
+
+        response = self._post(int(self.sku.type_formation_uip), party='26357')
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        number = response.json()['number']
+        self.assertEqual(len(number), 32)
+        self.assertTrue(number.endswith('-2635702'))
+
+    def test_natura_variant_short_party_rejected(self):
+        self.sku.type_formation_uip = TypeFormationUIP.natura_01.value
+        self.sku.save(update_fields=['type_formation_uip'])
+
+        response = self._post(int(self.sku.type_formation_uip), party='1234')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('5 цифр', response.json()['message'])
+
 
 class GenerateUipInactiveProductTests(TestCase):
     """Внешний generate-uip активирует неактивный продукт и создаёт УИП."""
@@ -2397,6 +2428,63 @@ class BuildLocalPartyNumberNaturaTests(TestCase):
 
         self.assertEqual(number, '046017510249302610010000-2640501')
         self.assertEqual(len(number), 32)
+
+
+class BuildLocalPartyNumberNaturaVariantTests(TestCase):
+    """Локальный УИП «НатураПРО (01)/(02)» (типы 6 и 7)."""
+
+    GTIN = '04601751029980'
+
+    def _build(self, type_value, party, production_date=None):
+        from app_cz.services.party_service import build_local_party_number
+
+        return build_local_party_number(
+            self.GTIN,
+            production_date or date(2026, 7, 24),
+            article='14362',
+            party=party,
+            type_formation_uip=type_value,
+        )
+
+    def test_natura_01_format(self):
+        number = self._build(TypeFormationUIP.natura_01.value, '26357')
+
+        self.assertEqual(number, '046017510299802607240000-2635701')
+        self.assertEqual(len(number), 32)
+        from app_cz.services.party_service import validate_party_number
+        self.assertTrue(validate_party_number(number))
+
+    def test_natura_02_format(self):
+        number = self._build(TypeFormationUIP.natura_02.value, '26357')
+
+        self.assertEqual(number, '046017510299802607240000-2635702')
+        self.assertEqual(len(number), 32)
+
+    def test_natura_variant_strips_line_marker_suffix(self):
+        number = self._build(TypeFormationUIP.natura_01.value, '26357g')
+
+        self.assertEqual(number, '046017510299802607240000-2635701')
+
+    def test_natura_variant_requires_exactly_five_digits(self):
+        for party in ('2635', '263579', '2635798', ''):
+            with self.subTest(party=party):
+                self.assertEqual(
+                    self._build(TypeFormationUIP.natura_01.value, party),
+                    '',
+                )
+
+    def test_natura_variant_rejects_wrong_total_length(self):
+        # Короткий GTIN не даёт 32 символа — номер не формируется.
+        from app_cz.services.party_service import build_local_party_number
+
+        number = build_local_party_number(
+            '0460175102998',
+            date(2026, 7, 24),
+            article='14362',
+            party='26357',
+            type_formation_uip=TypeFormationUIP.natura_01.value,
+        )
+        self.assertEqual(number, '')
 
 
 class BuildLocalPartyNumberNaturaAutoTests(TestCase):

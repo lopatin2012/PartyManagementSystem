@@ -158,6 +158,27 @@ def build_local_party_number(
     if party is None:
         return uip
 
+    # «НатураПРО (01)/(02)»: 5 цифр партии + фиксированный суффикс.
+    # Итоговый номер обязан быть ровно 32 символа, иначе УИП не формируем.
+    if type_formation_uip in (
+            TypeFormationUIP.natura_01.value,
+            TypeFormationUIP.natura_02.value,
+    ):
+        if len(gtin or '') != 14:
+            return ''
+        base = f'{gtin}{date_str}'.ljust(24, '0')
+        match = re.match(r'\d+', party.strip())
+        party_part = match.group(0) if match else ''
+        if len(party_part) != 5:
+            return ''
+        suffix = (
+            '01'
+            if type_formation_uip == TypeFormationUIP.natura_01.value
+            else '02'
+        )
+        number = f'{base}-{party_part}{suffix}'
+        return number if len(number) == 32 else ''
+
     match type_formation_uip:
         case TypeFormationUIP.general.value:
             base = f'{gtin}{date_str}{article_part}'  # 25 символов
@@ -196,8 +217,9 @@ def article_prefix_from_local_number(number: str) -> str:
     """
     Первые 5 символов артикула из локального номера УИП.
 
-    Для всех локальных типов, кроме «НатураПРО», позиции 20:25 — артикул
-    (см. `build_local_party_number`). Для «НатураПРО» и «НатураПРО (авто)»
+    Для всех локальных типов, кроме семейства «НатураПРО», позиции 20:25 —
+    артикул (см. `build_local_party_number`). Для «НатураПРО»,
+    «НатураПРО (авто)», «НатураПРО (01)» и «НатураПРО (02)»
     (GTIN + дата + `0000-` + партия) артикула в номере нет — возвращается
     пустая строка.
     """
@@ -2098,11 +2120,20 @@ def _generate_local_uip(
     )
 
     if not number:
-        return {
-            'is_error': True,
-            'message': f'Не удалось сформировать УИП. '
-                       f'Тип формирования {type_formation_uip}'
-        }
+        if type_formation_uip in (
+                TypeFormationUIP.natura_01.value,
+                TypeFormationUIP.natura_02.value,
+        ):
+            message = (
+                'Не удалось сформировать УИП: номер партии должен состоять '
+                'из 5 цифр, итоговый номер — ровно 32 символа.'
+            )
+        else:
+            message = (
+                f'Не удалось сформировать УИП. '
+                f'Тип формирования {type_formation_uip}'
+            )
+        return {'is_error': True, 'message': message}
 
     # Определяем целевой статус.
     if target_status is None:
