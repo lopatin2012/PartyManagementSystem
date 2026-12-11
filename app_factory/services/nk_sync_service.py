@@ -252,6 +252,36 @@ def get_product_set_items(product: Product) -> List[Dict]:
     return items
 
 
+def get_set_shelf_life_days(product: Product) -> Optional[int]:
+    """
+    Срок годности набора = минимум по вложенным товарам.
+
+    У карточки набора в НК нет собственного срока годности, поэтому
+    используем минимальный срок среди дочерних продуктов, которые уже
+    синхронизированы локально.
+    """
+    values = []
+    for item in get_product_set_items(product):
+        child = item.get('product')
+        if child is None:
+            continue
+        days = child.shelf_life_in_days
+        if not days and child.shelf_life_in_minutes:
+            days = math.ceil(child.shelf_life_in_minutes / (24 * 60))
+        if days:
+            values.append(days)
+    return min(values) if values else None
+
+
+def get_effective_shelf_life_days(product: Product) -> int:
+    """Срок годности для отображения: у набора — минимум по вложенным."""
+    if product.is_set:
+        calculated = get_set_shelf_life_days(product)
+        if calculated is not None:
+            return calculated
+    return product.shelf_life_in_days
+
+
 def _map_product_group(nk_product_group: str) -> str:
     """Маппинг кода товарной группы НК → ProductGroupChoices."""
     mapping = {
@@ -299,9 +329,12 @@ def sync_nk_to_products(
     packagings_created = 0
     skus_created = 0
     done = 0
+    set_products = []
 
     for nk in nk_products:
-        packagings_data = _parse_nc_packagings(nk.raw_data or {})
+        raw_data = nk.raw_data or {}
+        is_set = bool(raw_data.get('is_set') or raw_data.get('is_kit'))
+        packagings_data = _parse_nc_packagings(raw_data)
         gtin_values = [p['gtin'] for p in packagings_data if p['gtin']]
 
         # Ищем существующий Product: по national_product FK или по GTIN.
@@ -338,8 +371,9 @@ def sync_nk_to_products(
             if product.national_product_id != nk.id:
                 product.national_product = nk
                 changed = True
-            # Срок годности из НК (или дефолт) — перезаписываем.
-            if product.shelf_life_in_days != shelf_life:
+            # У набора нет собственного срока годности — считаем минимум
+            # по вложенным товарам после обработки всего списка.
+            if not is_set and product.shelf_life_in_days != shelf_life:
                 product.shelf_life_in_days = shelf_life
                 changed = True
             if changed:
@@ -356,6 +390,9 @@ def sync_nk_to_products(
                 national_product=nk,
             )
             products_created += 1
+
+        if is_set:
+            set_products.append(product)
 
         # Создаём/обновляем ProductSKU из кодов учётной системы поставщика
         # (только при отсутствии номенклатуры; article при синхронизации не меняется).
@@ -396,6 +433,18 @@ def sync_nk_to_products(
             progress['products_updated'] = products_updated
             progress['packagings_created'] = packagings_created
             progress['skus_created'] = skus_created
+
+    # Наборы обрабатываем после всех товаров: дочерние продукты могли быть
+    # созданы позже самой карточки набора.
+    for product in set_products:
+        calculated = get_set_shelf_life_days(product)
+        if calculated is not None and product.shelf_life_in_days != calculated:
+            product.shelf_life_in_days = calculated
+            product.save(update_fields=['shelf_life_in_days'])
+            products_updated += 1
+
+    if progress is not None:
+        progress['products_updated'] = products_updated
 
     logger.info(
         f'Синхронизация Product из НК: создано {products_created}, '

@@ -298,7 +298,7 @@ class ProductSetDisplayTests(TestCase):
         self.child_2 = Product.objects.create(
             group=ProductGroupChoices.MILK,
             name='Сыр Мадагаскарская ваниль',
-            shelf_life_in_days=45,
+            shelf_life_in_days=30,
             item_condition=StateConditionChoices.READY_ORDER_KM,
             card_status=CardStateChoices.PUBLISHED,
         )
@@ -323,6 +323,8 @@ class ProductSetDisplayTests(TestCase):
         self.assertContains(response, '04601751029270')
         self.assertContains(response, '04601751029256')
         self.assertContains(response, '2')
+        # У набора нет своего срока годности — показываем минимум по составу.
+        self.assertContains(response, 'срок годности 30 дн.')
 
     def test_list_marks_product_as_set(self):
         self.client.force_login(self.user)

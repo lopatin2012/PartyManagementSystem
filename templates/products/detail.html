@@ -14,7 +14,7 @@
         <h1>{{ product.name }}</h1>
         <p class="subtitle">
             {{ product.get_group_display }}
-            · срок годности {{ product.shelf_life_in_days }} дн.
+            · срок годности {{ shelf_life_days }} дн.
             · {{ product.get_item_condition_display }}
             · {{ product.get_card_status_display }}
             {% if is_set %}· <span class="badge">Набор</span>{% endif %}
