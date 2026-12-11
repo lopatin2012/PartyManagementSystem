@@ -486,3 +486,9 @@ class ProductSkuAdminTypeChoicesTests(SimpleTestCase):
         self.assertEqual(
             choices[TypeFormationUIP.natura_auto.value], 'НатураПРО (авто)',
         )
+        self.assertEqual(
+            choices[TypeFormationUIP.natura_01.value], 'НатураПРО (01)',
+        )
+        self.assertEqual(
+            choices[TypeFormationUIP.natura_02.value], 'НатураПРО (02)',
+        )
