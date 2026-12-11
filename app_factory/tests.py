@@ -15,6 +15,7 @@ from app_factory.models import (
     CardStateChoices,
     Factory,
     Line,
+    NationalCatalogProduct,
     PackagingLevelChoices,
     Product,
     ProductGroupChoices,
@@ -25,6 +26,7 @@ from app_factory.models import (
     TypeFormationUIP,
     Workshop,
 )
+from app_factory.services.nk_sync_service import sync_nk_to_products
 from app_factory.services.product_activity_sync import sync_product_activity
 from app_factory.selectors import find_sku_for_factory, prefer_linked_skus
 
@@ -461,6 +463,74 @@ class SkuFactoryLinkTests(TestCase):
             sku.article for sku in prefer_linked_skus(self.product.skus.all())
         ]
         self.assertEqual(articles, ['91307', '91229'])
+
+
+class NationalCatalogSetShelfLifeTests(TestCase):
+    """Срок годности набора = минимум по вложенным товарам."""
+
+    @staticmethod
+    def _raw(gtin, shelf_life=None, set_gtins=None):
+        raw = {
+            'identified_by': [{
+                'type': 'gtin',
+                'level': 'trade-unit',
+                'value': gtin,
+                'multiplier': 1,
+            }],
+            'good_attrs': [],
+        }
+        if shelf_life is not None:
+            raw['good_attrs'].append({
+                'attr_name': 'Срок годности',
+                'attr_value': str(shelf_life),
+                'attr_value_type': 'сут.',
+            })
+        if set_gtins is not None:
+            raw['is_set'] = True
+            raw['set_gtins'] = set_gtins
+        return raw
+
+    def _nk(self, good_id, gtin, name, **kwargs):
+        return NationalCatalogProduct.objects.create(
+            good_id=good_id,
+            gtin=gtin,
+            name=name,
+            card_state=CardStateChoices.PUBLISHED,
+            state_condition=StateConditionChoices.READY_ORDER_KM,
+            product_group='milk',
+            raw_data=self._raw(gtin, **kwargs),
+        )
+
+    def test_set_shelf_life_is_minimum_of_children(self):
+        self._nk(
+            100,
+            '04601751030566',
+            'Набор сыров',
+            set_gtins=[
+                {'gtin': '4601751029270', 'quantity': 1},
+                {'gtin': '4601751029256', 'quantity': 2},
+            ],
+        )
+        self._nk(
+            101,
+            '04601751029270',
+            'Сыр 45 дней',
+            shelf_life=45,
+        )
+        self._nk(
+            102,
+            '04601751029256',
+            'Сыр 30 дней',
+            shelf_life=30,
+        )
+
+        result = sync_nk_to_products()
+
+        set_product = Product.objects.get(
+            national_product__good_id=100,
+        )
+        self.assertEqual(set_product.shelf_life_in_days, 30)
+        self.assertGreaterEqual(result['products_created'], 3)
 
 
 class ProductSkuAdminTypeChoicesTests(SimpleTestCase):

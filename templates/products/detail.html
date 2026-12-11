@@ -14,9 +14,10 @@
         <h1>{{ product.name }}</h1>
         <p class="subtitle">
             {{ product.get_group_display }}
-            · срок годности {{ product.shelf_life_in_days }} дн.
+            · срок годности {{ shelf_life_days }} дн.
             · {{ product.get_item_condition_display }}
             · {{ product.get_card_status_display }}
+            {% if is_set %}· <span class="badge">Набор</span>{% endif %}
         </p>
     </div>
 
@@ -51,6 +52,35 @@
             <button type="submit" class="btn-primary">Сохранить</button>
         </form>
     </section>
+
+    {% if set_items %}
+    <!-- СОСТАВ НАБОРА -->
+    <section class="card">
+        <h2>Вложенные товары (состав набора)</h2>
+        <table class="data-table">
+            <thead>
+                <tr><th>Товар</th><th>GTIN</th><th>Количество</th></tr>
+            </thead>
+            <tbody>
+                {% for item in set_items %}
+                    <tr>
+                        <td>
+                            {% if item.product %}
+                                <a href="{% url 'product_control_detail' item.product.id %}">
+                                    {{ item.product.name }}
+                                </a>
+                            {% else %}
+                                <span class="muted">Не найден в СУП</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ item.gtin }}</td>
+                        <td>{{ item.quantity }}</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
 
     <!-- НОМЕНКЛАТУРА -->
     <section class="card">
@@ -145,7 +175,11 @@
                 </div>
             </div>
         {% empty %}
-            <p class="muted">У продукта нет номенклатуры.</p>
+            {% if is_set %}
+                <p class="muted">Это набор; номенклатура ведётся у вложенных товаров.</p>
+            {% else %}
+                <p class="muted">У продукта нет номенклатуры.</p>
+            {% endif %}
         {% endfor %}
     </section>
 

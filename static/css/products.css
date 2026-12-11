@@ -351,6 +351,17 @@
     font-weight: 500;
 }
 
+.products-page .data-table a,
+.products-page .data-table a:visited {
+    color: var(--accent-green);
+    text-decoration: none;
+}
+
+.products-page .data-table a:hover {
+    color: #d4e84b;
+    text-decoration: underline;
+}
+
 .products-page .data-table tbody tr:hover td {
     background: rgba(255, 255, 255, 0.04);
 }

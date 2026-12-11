@@ -35,6 +35,10 @@ from app_factory.models import (
     TypeFormationUIP,
 )
 from app_factory.selectors import prefer_linked_skus
+from app_factory.services.nk_sync_service import (
+    get_effective_shelf_life_days,
+    get_product_set_items,
+)
 
 from app_uip.models import UIP, ProductionParty, PartyStatusChoices
 
@@ -410,7 +414,12 @@ class ProductControlView(LoginRequiredMixin, TemplateView):
                 skus__product_production_locations__line__workshop__factory_id=factory_id
             ).distinct()
 
-        queryset = queryset.prefetch_related('skus', 'packagings').order_by('name')
+        queryset = (
+            queryset
+            .select_related('national_product')
+            .prefetch_related('skus', 'packagings')
+            .order_by('name')
+        )
 
         paginator = Paginator(queryset, 50)
         page_obj = paginator.get_page(get.get('page', 1))
@@ -547,6 +556,9 @@ class ProductControlDetailView(LoginRequiredMixin, View):
             'title_name': product.name,
             'page_name': 'Контроль продукции',
             'product': product,
+            'is_set': product.is_set,
+            'set_items': get_product_set_items(product),
+            'shelf_life_days': get_effective_shelf_life_days(product),
             'sku_rows': sku_rows,
             'packagings': list(product.packagings.all()),
             'type_choices': TypeFormationUIP.choices,

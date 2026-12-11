@@ -60,6 +60,7 @@
                     <div class="product-card-title">
                         <a class="product-name" href="{% url 'product_control_detail' product.id %}">{{ product.name }}</a>
                         <span class="badge">{{ product.get_group_display }}</span>
+                        {% if product.is_set %}<span class="badge">Набор</span>{% endif %}
                         {% if product.is_active %}
                             <span class="badge badge-on">Активен</span>
                         {% else %}
