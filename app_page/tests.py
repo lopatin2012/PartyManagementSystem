@@ -16,6 +16,7 @@ from app_factory.models import (
     CardStateChoices,
     Factory,
     Line,
+    NationalCatalogProduct,
     PackagingLevelChoices,
     Product,
     ProductGroupChoices,
@@ -233,6 +234,102 @@ class ProductControlViewTests(TestCase):
 
         self.assertEqual(response.status_code, 404)
 
+
+
+@STATIC_OVERRIDE
+class ProductSetDisplayTests(TestCase):
+    """Набор из НК показывает вложенные товары, а не только свой GTIN."""
+
+    def setUp(self):
+        for patcher in (
+            patch(
+                'config.context_processors.check_factories',
+                return_value={'is_ok': True, 'factories': []},
+            ),
+            patch(
+                'app_helper.service_helper.diagnose_service',
+                return_value={'is_available': True, 'checks': {'summary': {'ok': True}}},
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.user = User.objects.create_user(username='set-user', password='pass')
+        self.nk_set = NationalCatalogProduct.objects.create(
+            good_id=1205805948,
+            gtin='04601751030566',
+            name='Набор ассорти сыров',
+            raw_data={
+                'is_set': True,
+                'set_gtins': [
+                    {'gtin': '4601751029270', 'quantity': 1},
+                    {'gtin': '4601751029256', 'quantity': 2},
+                ],
+            },
+        )
+        self.set_product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Набор ассорти сыров',
+            shelf_life_in_days=100,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+            national_product=self.nk_set,
+        )
+        ProductPackaging.objects.create(
+            product=self.set_product,
+            level=PackagingLevelChoices.UNIT,
+            gtin='04601751030566',
+            quantity_inside=1,
+        )
+
+        self.child_1 = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Сыр Балтийский кокос',
+            shelf_life_in_days=45,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+        )
+        ProductPackaging.objects.create(
+            product=self.child_1,
+            level=PackagingLevelChoices.UNIT,
+            gtin='04601751029270',
+            quantity_inside=1,
+        )
+        self.child_2 = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Сыр Мадагаскарская ваниль',
+            shelf_life_in_days=45,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+        )
+        ProductPackaging.objects.create(
+            product=self.child_2,
+            level=PackagingLevelChoices.UNIT,
+            gtin='04601751029256',
+            quantity_inside=1,
+        )
+
+    def test_detail_shows_nested_products(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(
+            reverse('product_control_detail', args=[self.set_product.id]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Вложенные товары (состав набора)')
+        self.assertContains(response, 'Сыр Балтийский кокос')
+        self.assertContains(response, 'Сыр Мадагаскарская ваниль')
+        self.assertContains(response, '04601751029270')
+        self.assertContains(response, '04601751029256')
+        self.assertContains(response, '2')
+
+    def test_list_marks_product_as_set(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(reverse('product_control'))
+
+        self.assertContains(response, 'Набор')
 
 
 @STATIC_OVERRIDE

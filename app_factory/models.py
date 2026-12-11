@@ -226,6 +226,14 @@ class Product(UUIDModel):
         packaging = self.packagings.filter(level=PackagingLevelChoices.UNIT).first()
         return packaging.gtin if packaging else None
 
+    @property
+    def is_set(self) -> bool:
+        """Является ли продукт набором/комплектом по карточке НК."""
+        if not self.national_product_id:
+            return False
+        raw_data = self.national_product.raw_data or {}
+        return bool(raw_data.get('is_set') or raw_data.get('is_kit'))
+
 
 class ProductPackaging(UUIDModel):
     """Физическая упаковка продукта с собственным GTIN (для агрегации)"""

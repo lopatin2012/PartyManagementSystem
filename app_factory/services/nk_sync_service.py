@@ -200,6 +200,58 @@ def _parse_nc_packagings(raw_data: Dict) -> List[Dict]:
     return packagings
 
 
+def get_product_set_items(product: Product) -> List[Dict]:
+    """
+    Состав набора/комплекта из карточки НК.
+
+    НК хранит вложенные товары в `set_gtins`: [{'gtin': ..., 'quantity': ...}].
+    GTIN может быть 13-значным — нормализуем до 14. Возвращаем товары в
+    порядке карточки; если дочерний товар ещё не синхронизирован, product=None.
+    """
+    nk = product.national_product
+    if nk is None:
+        return []
+
+    raw_data = nk.raw_data or {}
+    if not (raw_data.get('is_set') or raw_data.get('is_kit')):
+        return []
+
+    items = []
+    seen = {}
+    for raw_item in raw_data.get('set_gtins') or []:
+        if not isinstance(raw_item, dict):
+            continue
+        gtin = _normalize_gtin(raw_item.get('gtin', ''))
+        if not gtin:
+            continue
+        try:
+            quantity = int(raw_item.get('quantity') or 1)
+        except (TypeError, ValueError):
+            quantity = 1
+        if gtin in seen:
+            seen[gtin]['quantity'] += quantity
+            continue
+        item = {'gtin': gtin, 'quantity': quantity, 'product': None}
+        seen[gtin] = item
+        items.append(item)
+
+    if not items:
+        return []
+
+    packagings = (
+        ProductPackaging.objects
+        .filter(gtin__in=[item['gtin'] for item in items])
+        .select_related('product')
+    )
+    products_by_gtin = {
+        packaging.gtin: packaging.product for packaging in packagings
+    }
+    for item in items:
+        item['product'] = products_by_gtin.get(item['gtin'])
+
+    return items
+
+
 def _map_product_group(nk_product_group: str) -> str:
     """Маппинг кода товарной группы НК → ProductGroupChoices."""
     mapping = {
