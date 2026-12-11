@@ -386,6 +386,7 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
                 'status': None,
                 'status_display': None,
                 'is_active': False,
+                'status_description': 'УИП не найден в системе.',
                 'is_registered': False,
                 'is_reserved': False,
                 'detail': 'УИП не найден в системе',
