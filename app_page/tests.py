@@ -596,6 +596,13 @@ class NavigationUipLinkTests(TestCase):
 
         self.assertNotContains(response, 'href="/uip/"')
 
+    def test_home_has_cz_check_button(self):
+        response = self.client.get(reverse('home'))
+
+        self.assertContains(response, 'Проверить в ЧЗ')
+        self.assertContains(response, reverse('api-check-uip-number'))
+        self.assertContains(response, 'mainSearchInput')
+
 
 @STATIC_OVERRIDE
 class FactoryScopedUipVisibilityTests(TestCase):

@@ -41,11 +41,17 @@ urlpatterns = [
         views.api_report_uip,
         name='api-report-uip'
     ),
-    # Проверка УИП в рассинхроне: попытка резервирования номера в ЧЗ.
+    # Проверка УИП в рассинхроне по id (метод /party-numbers/check).
     path(
         'api/check-uip-cz/',
         views.api_check_uip_cz,
         name='api-check-uip-cz'
+    ),
+    # Проверка регистрации УИП по номеру (поиск, без локальной записи).
+    path(
+        'api/check-uip-number/',
+        views.api_check_uip_number,
+        name='api-check-uip-number'
     ),
     # Снятие с резерва партии.
     path(

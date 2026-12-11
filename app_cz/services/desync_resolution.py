@@ -1,20 +1,27 @@
 # app_cz/services/desync_resolution.py
 
 """
-Автоматический разбор УИП в рассинхроне (`UIP.is_desync=True`) по кодам.
+Разбор УИП в рассинхроне (`UIP.is_desync=True`).
 
-Рассинхрон копится в двух видах, и задача разбирает оба:
+Основной источник истины — True API `/api/v3/true-api/party-numbers/check`
+(метод проверки партий по id, API 770.0): он ищет партию только среди
+«выпущенных» — по которым поданы сведения о кодах с указанием номера партии.
+Найденная партия считается зарегистрированной; резерв для проверки больше
+не нужен.
 
-* `reserved_cz` / `reserved_local`, которых больше нет в резерве ЧЗ:
-  - если по коду из задания отчёт о нанесении сформирован (код APPLIED /
-    INTRODUCED / WITHDRAWN в ЧЗ) — УИП переводится в `registered`; дальше
-    работает обычная статусная лестница (`closed` → `archived`);
-  - если кода нет или он не использован, регистрация **не подтверждается**:
-    УИП остаётся в рассинхроне до ручного разбора. Сгоревший резерв
-    автоматически не перерезервируется — только по запросу задания или
-    вручную.
-* `registered` / `closed` / `archived`, которые всё ещё числятся в резерве ЧЗ:
-  статус не меняется, снимается только флаг `is_desync`.
+Задачи и ручная проверка:
+
+* `verify_desync_uips` — проверяет номера в ЧЗ пачками и снимает
+  `is_desync` у найденных; если номера нет среди выпущенных, смотрит список
+  резерва ЧЗ: номер в резерве → `reserved_*`, иначе УИП остаётся в
+  рассинхроне.
+* `reconcile_desync_uips` — быстрая сверка со списком резерва ЧЗ; регистрацию
+  не угадывает, оставляет её `verify_desync_uips`.
+* `resolve_desync_uips` — резервный разбор по кодам (`/cises/info`) для
+  случаев, когда проверка по номеру недоступна; по кодам подтверждает
+  регистрацию, но ничего не перерезервирует.
+* Ручная кнопка «Проверить в ЧЗ» (`check_uip_in_cz`) использует тот же
+  `/party-numbers/check` и не пытается зарезервировать номер.
 
 Код для проверки берётся из локальных `CISCode` УИП; если локальных кодов нет —
 запрашивается один код у сервера завода (`get_any_code_for_task` по
@@ -26,9 +33,6 @@
 
 import logging
 
-from django.db.models import Q
-from django.utils import timezone
-
 from app_cz.models import CISCode, CISCodesStatusChoices, ProductionCodeStatusChoices
 from app_uip.models import UIP, PartyStatusChoices, ProductionParty
 
@@ -36,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 # Максимум УИП, разбираемых за один прогон (защита от большой очереди).
 MAX_UIPS_PER_RUN = 200
-# Максимум УИП за один прогон перерезервирования.
+# Максимум УИП за один прогон проверки регистрации.
 VERIFY_BATCH_SIZE = 200
 # Максимум кодов одного УИП, отправляемых в /cises/info за прогон.
 MAX_CODES_PER_UIP = 100
@@ -208,7 +212,9 @@ def _clear_desync(uip: UIP) -> bool:
     return True
 
 
-def _register_by_code(uip: UIP, source: str, note: str) -> tuple:
+def _register_by_code(
+        uip: UIP, source: str, note: str, changed_by=None,
+) -> tuple:
     """
     Код(ы) УИП нанесены в ЧЗ → подтверждаем регистрацию.
 
@@ -222,6 +228,7 @@ def _register_by_code(uip: UIP, source: str, note: str) -> tuple:
     if uip.status in REGISTRABLE_STATUSES:
         uip.change_status(
             PartyStatusChoices.REGISTERED, source=source, note=note,
+            changed_by=changed_by,
         )
         status_changed = True
     elif uip.status not in REGISTERED_STATUSES:
@@ -244,7 +251,9 @@ def _reserved_target_status(uip: UIP) -> str:
     return PartyStatusChoices.RESERVED_CZ
 
 
-def _set_reserved(uip: UIP, source: str, note: str) -> tuple:
+def _set_reserved(
+        uip: UIP, source: str, note: str, changed_by=None,
+) -> tuple:
     """
     Код(ы) УИП НЕ нанесены → УИП числится зарезервированным.
 
@@ -257,50 +266,12 @@ def _set_reserved(uip: UIP, source: str, note: str) -> tuple:
     if uip.status in REGISTRABLE_STATUSES:
         target = _reserved_target_status(uip)
         if uip.status != target:
-            uip.change_status(target, source=source, note=note)
+            uip.change_status(
+                target, source=source, note=note, changed_by=changed_by,
+            )
             status_changed = True
 
     return status_changed, _clear_desync(uip)
-
-
-def _is_production_outdated(uip: UIP) -> bool:
-    """Дата производства уже прошла — перерезервировать УИП нет смысла."""
-    return bool(
-        uip.production_date
-        and uip.production_date < timezone.now().date()
-    )
-
-
-def _can_reserve_by_shelf_life(uip: UIP) -> bool:
-    """
-    Подлежит ли УИП резервированию по сроку годности и дате производства.
-
-    Короткий срок (<=40 дней) до 01.03.2027 не резервируется — такие УИП
-    не трогаем автоматически, чтобы не создавать лишний резерв.
-    """
-    if not uip.product_sku_id:
-        return False
-    from app_cz.services.party_service import should_reserve_in_cz
-
-    try:
-        return should_reserve_in_cz(uip.product_sku, uip.production_date)
-    except (AttributeError, TypeError):
-        return False
-
-
-def _reserve_age_allows_registration(uip: UIP, burn_days: int) -> bool:
-    """
-    Мог ли номер быть использован, а не сгореть.
-
-    Если с резервирования прошло меньше burn_days, номер ещё не мог сгореть:
-    его исчезновение из резерва означает регистрацию. Ровно burn_days и
-    больше — уже не «точно не сгорел». Без даты резервирования не гадаем:
-    такой УИП, скорее всего, черновик, и регистрировать его нельзя.
-    """
-    if not uip.reservation_date:
-        return False
-    age_days = (timezone.now().date() - uip.reservation_date).days
-    return 0 <= age_days < burn_days
 
 
 def check_uip_in_cz(
@@ -308,18 +279,17 @@ def check_uip_in_cz(
         source: str = 'api',
         changed_by=None,
         reserved_numbers=None,
-        ignore_production_date: bool = False,
 ) -> dict:
     """
-    Проверяет один УИП в ЧЗ (как кнопка «Проверить в ЧЗ»).
+    Проверяет регистрацию УИП в ЧЗ по номеру, без резервирования.
 
-    1. Пробует зарезервировать номер: успех → номер был свободен,
-       УИП возвращается в `reserved_local`.
-    2. ЧЗ отказал → проверяет коды УИП; использованный код → `registered`.
-    3. Код не подтвердил → смотрит список резерва ЧЗ: номер есть → reserved;
-       номера нет и резерв не старше `BURN_DAYS` → registered (номер не мог
-       сгореть, значит использован).
-    4. Иначе УИП остаётся в рассинхроне.
+    Использует True API `/api/v3/true-api/party-numbers/check` (метод
+    проверки партий по id, версия API 770.0). Метод ищет партию только
+    среди выпущенных — по которым поданы сведения о кодах с номером партии.
+
+    - партия найдена → `registered`, флаг `is_desync` снимается;
+    - не найдена → смотрим список резерва ЧЗ: номер в резерве → `reserved`;
+    - иначе → `desync` (нужен ручной разбор).
 
     :param reserved_numbers: заранее полученный список резерва (для массовой
         проверки), чтобы не запрашивать его на каждый УИП.
@@ -335,82 +305,54 @@ def check_uip_in_cz(
             'new_status': uip.status,
         }
 
-    if not uip.product_sku_id or not uip.product_sku.product.group:
+    if uip.status == PartyStatusChoices.DELETED:
         return {
-            'is_error': True,
+            'is_error': False,
             'result': 'desync',
-            'message': 'У продукта не указана товарная группа.',
+            'message': (
+                f'УИП {uip.number} удалён — статус удалённого УИП не меняется.'
+            ),
             'number': uip.number,
             'new_status': uip.status,
         }
 
     from app_cz.services.party_service import (
+        check_registered_party_numbers,
         get_reserved_party_numbers,
-        reserve_party_numbers_cz,
-    )
-    from app_cz.services.reserve_monitor import BURN_DAYS
-
-    product_group = uip.product_sku.product.group
-    outdated = (
-        _is_production_outdated(uip) and not ignore_production_date
     )
 
-    if outdated:
-        # Устаревший УИП не перерезервируем: проверяем только код и список
-        # резерва. Если номер свободен — оставляем в рассинхроне.
-        result = {
-            'is_error': True,
-            'error_kind': 'outdated',
-            'message_error': 'Дата производства уже прошла',
-        }
-    else:
-        # Прямое резервирование в ЧЗ (без проверки локальных дубликатов).
-        result = reserve_party_numbers_cz(
-            product_group=product_group,
-            party_numbers=[uip.number],
-        )
+    check = check_registered_party_numbers([uip.number])
+    registered = (check.get('registered') or {}).get(uip.number)
 
-    if not result.get('is_error'):
-        uip.reservation_date = timezone.now().date()
-        uip.is_desync = False
-        uip.description = (
-            'Проверка в ЧЗ: номер зарезервирован повторно (резерв снят)'
-        )
-        uip.save(update_fields=[
-            'reservation_date', 'is_desync', 'description', 'updated_at',
-        ])
-        # Ручная проверка в ЧЗ может исправлять ошибочный терминальный
-        # статус (номер оказался свободен) — это осознанный force-переход,
-        # который фиксируется в истории статусов.
-        uip.change_status(
-            PartyStatusChoices.RESERVED_LOCAL,
+    if registered is True:
+        _status_changed, desync_cleared = register_desync_uip(
+            uip,
             source=source,
-            note='Проверка в ЧЗ: номер зарезервирован повторно',
+            note=(
+                'Проверка в ЧЗ: партия найдена среди выпущенных '
+                '(зарегистрирована)'
+            ),
             changed_by=changed_by,
-            force=not UIP.is_transition_allowed(
-                uip.status, PartyStatusChoices.RESERVED_LOCAL,
-            ),
         )
-        return {
-            'is_error': False,
-            'result': 'reserved',
-            'message': (
-                f'УИП {uip.number} зарезервирован повторно — резерв был снят.'
-            ),
-            'number': uip.number,
-            'new_status': PartyStatusChoices.RESERVED_LOCAL,
-        }
-
-    # ЧЗ не дал зарезервировать: подтверждаем регистрацию по коду.
-    if resolve_desync_uip(
-        uip,
-        source=source,
-        note='Проверка в ЧЗ: регистрация подтверждена по коду (код нанесён в ЧЗ)',
-    ):
         return {
             'is_error': False,
             'result': 'registered',
-            'message': f'УИП {uip.number} зарегистрирован (код нанесён в ЧЗ).',
+            'message': (
+                f'УИП {uip.number} зарегистрирован: партия найдена в ГИС МТ.'
+            ),
+            'number': uip.number,
+            'new_status': uip.status,
+            'desync_cleared': desync_cleared,
+        }
+
+    if check.get('is_error'):
+        return {
+            'is_error': True,
+            'result': 'desync',
+            'message': (
+                check.get('message_error')
+                or 'Не удалось проверить УИП в ЧЗ.'
+            ),
             'number': uip.number,
             'new_status': uip.status,
         }
@@ -418,31 +360,34 @@ def check_uip_in_cz(
     if reserved_numbers is None:
         reserved_numbers = get_reserved_party_numbers()
     if reserved_numbers is None:
-        if outdated:
-            message = (
-                f'УИП {uip.number} устарел (дата производства '
-                f'{uip.production_date:%d.%m.%Y}), перерезервирование не '
-                f'выполняется; список резерва ЧЗ недоступен.'
-            )
-        else:
-            message = (
-                'ЧЗ не дал зарезервировать номер, код регистрацию не '
-                'подтверждает, и список резерва ЧЗ недоступен — УИП '
-                'остаётся в рассинхроне.'
-            )
         return {
             'is_error': False,
             'result': 'desync',
-            'message': message,
+            'message': (
+                f'УИП {uip.number} не найден среди выпущенных; список '
+                f'резерва ЧЗ недоступен — УИП остаётся в рассинхроне.'
+            ),
             'number': uip.number,
             'new_status': uip.status,
         }
 
     if uip.number in reserved_numbers:
-        set_desync_uip_reserved(
+        if uip.status in REGISTERED_STATUSES:
+            return {
+                'is_error': False,
+                'result': 'desync',
+                'message': (
+                    f'УИП {uip.number} локально зарегистрирован, но числится '
+                    f'в резерве ЧЗ — реальный рассинхрон.'
+                ),
+                'number': uip.number,
+                'new_status': uip.status,
+            }
+        _status_changed, desync_cleared = set_desync_uip_reserved(
             uip,
             source=source,
             note='Проверка в ЧЗ: номер числится зарезервированным в ЧЗ',
+            changed_by=changed_by,
         )
         return {
             'is_error': False,
@@ -450,50 +395,15 @@ def check_uip_in_cz(
             'message': f'УИП {uip.number} числится зарезервированным в ЧЗ.',
             'number': uip.number,
             'new_status': uip.status,
-        }
-
-    if result.get('error_kind', 'cz') == 'cz':
-        # ЧЗ отказал в резервировании, а номера нет в списке резерва:
-        # значит, номер занят — УИП уже зарегистрирован/использован.
-        register_desync_uip(
-            uip,
-            source=source,
-            note=(
-                'Проверка в ЧЗ: резерв невозможен, номера нет в списке '
-                'резерва — УИП зарегистрирован'
-            ),
-        )
-        return {
-            'is_error': False,
-            'result': 'registered',
-            'message': (
-                f'УИП {uip.number} зарегистрирован: ЧЗ не дал зарезервировать '
-                f'номер, и в списке резерва его нет.'
-            ),
-            'number': uip.number,
-            'new_status': uip.status,
-        }
-
-    if outdated:
-        return {
-            'is_error': False,
-            'result': 'desync',
-            'message': (
-                f'УИП {uip.number} устарел (дата производства '
-                f'{uip.production_date:%d.%m.%Y}), перерезервирование не '
-                f'выполняется — УИП остаётся в рассинхроне.'
-            ),
-            'number': uip.number,
-            'new_status': uip.status,
+            'desync_cleared': desync_cleared,
         }
 
     return {
         'is_error': False,
         'result': 'desync',
         'message': (
-            f'Номера {uip.number} нет в резерве ЧЗ, зарезервировать его '
-            f'не удалось, код регистрацию не подтверждает — УИП остаётся '
-            f'в рассинхроне.'
+            f'УИП {uip.number} не найден среди выпущенных и в резерве ЧЗ — '
+            f'остаётся в рассинхроне.'
         ),
         'number': uip.number,
         'new_status': uip.status,
@@ -502,15 +412,13 @@ def check_uip_in_cz(
 
 def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
     """
-    Периодическое перерезервирование УИП в рассинхроне.
+    Проверяет регистрацию УИП в рассинхроне методом ЧЗ по номеру.
 
-    Берёт `reserved_*` с известной датой резервирования (включая старше
-    30 дней), датой производства не раньше сегодняшней и продукт, который
-    вообще подлежит резервированию по сроку годности (<=40 дней — только
-    с 01.03.2027), самые старые — первыми, и для каждого запускает
-    `check_uip_in_cz`: попытка резерва → код → список резерва. УИП без даты
-    резерва, с прошедшей датой производства или коротким сроком годности
-    до 01.03.2027 не трогаем.
+    Использует True API `/api/v3/true-api/party-numbers/check` (проверка
+    только среди выпущенных партий). Резерв больше не требуется:
+    найденная партия → `registered`, флаг `is_desync` снимается.
+    Если партия не найдена, проверяем список резерва ЧЗ: номер в резерве →
+    `reserved`, иначе УИП остаётся в рассинхроне.
 
     :param max_uips: максимум УИП за прогон.
     :return: сводка.
@@ -525,72 +433,77 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
         'message': '',
     }
 
-    from app_cz.enums import SHORT_SHELF_LIFE_RESERVE_FROM
-    from app_cz.services.party_service import uip_draft_shelf_life_days
-
-    today = timezone.now().date()
-    draft_days = uip_draft_shelf_life_days()
     uips = list(
         UIP.objects
-        .filter(
-            is_desync=True,
-            status__in=RESERVED_STATUSES,
-            reservation_date__isnull=False,
-            production_date__gte=today,
-        )
-        .filter(
-            Q(product_sku__product__shelf_life_in_days__gt=draft_days)
-            | Q(production_date__gte=SHORT_SHELF_LIFE_RESERVE_FROM)
-        )
+        .filter(is_desync=True)
+        .exclude(status__in=SKIPPED_STATUSES)
+        .exclude(number='')
         .select_related('product_sku__product')
-        .order_by('reservation_date', 'created_at')[:max_uips]
+        .order_by('updated_at')[:max_uips]
     )
     if not uips:
-        summary['message'] = 'Нет УИП в рассинхроне для перерезервирования'
+        summary['message'] = 'Нет УИП в рассинхроне для проверки'
         logger.info(summary['message'])
         return summary
 
-    from app_cz.services.party_service import get_reserved_party_numbers
+    from app_cz.services.party_service import (
+        check_registered_party_numbers,
+        get_reserved_party_numbers,
+    )
+
+    check = check_registered_party_numbers([uip.number for uip in uips])
+    registered_numbers = check.get('registered') or {}
+    if check.get('is_error'):
+        summary['is_error'] = True
+        summary['errors'] += 1
+        logger.warning(
+            'Проверка регистрации УИП: %s',
+            check.get('message_error') or 'ошибка ЧЗ',
+        )
 
     reserved_numbers = get_reserved_party_numbers()
     if reserved_numbers is None:
         summary['is_error'] = True
-        summary['message'] = (
-            'Список резерва ЧЗ недоступен — перерезервирование не выполнено'
-        )
-        logger.warning(summary['message'])
-        return summary
+        summary['errors'] += 1
 
     for uip in uips:
         summary['checked'] += 1
-        try:
-            result = check_uip_in_cz(
+        if registered_numbers.get(uip.number) is True:
+            _status_changed, desync_cleared = register_desync_uip(
                 uip,
                 source='service',
-                reserved_numbers=reserved_numbers,
+                note=(
+                    'Проверка в ЧЗ: партия найдена среди выпущенных '
+                    '(зарегистрирована)'
+                ),
             )
-        except Exception:
-            logger.exception(
-                f'Перерезервирование: ошибка проверки УИП {uip.number}'
-            )
-            summary['errors'] += 1
-            summary['is_error'] = True
+            summary['registered'] += 1
+            if not desync_cleared:
+                summary['desync'] += 1
             continue
 
-        if result.get('is_error'):
-            summary['errors'] += 1
-            summary['is_error'] = True
-        elif result['result'] == 'reserved':
+        if reserved_numbers is not None and uip.number in reserved_numbers:
+            if uip.status in REGISTERED_STATUSES:
+                # Локально уже registered/closed/archived, но ЧЗ держит номер
+                # в резерве — это реальный рассинхрон, статус не меняем.
+                summary['desync'] += 1
+                continue
+            _status_changed, desync_cleared = set_desync_uip_reserved(
+                uip,
+                source='service',
+                note='Проверка в ЧЗ: номер числится зарезервированным в ЧЗ',
+            )
             summary['reserved'] += 1
-        elif result['result'] == 'registered':
-            summary['registered'] += 1
-        else:
-            summary['desync'] += 1
+            if not desync_cleared:
+                summary['desync'] += 1
+            continue
+
+        summary['desync'] += 1
 
     summary['message'] = (
-        f'Перерезервирование УИП: проверено {summary["checked"]}, '
-        f'восстановлено в резерв {summary["reserved"]}, '
+        f'Проверка УИП в рассинхроне: проверено {summary["checked"]}, '
         f'зарегистрировано {summary["registered"]}, '
+        f'в резерве {summary["reserved"]}, '
         f'осталось в рассинхроне {summary["desync"]}, '
         f'ошибок {summary["errors"]}'
     )
@@ -600,24 +513,19 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
 
 def reconcile_desync_uips() -> dict:
     """
-    Быстрая сверка УИП в рассинхроне со списком резерва ЧЗ (без /cises/info).
+    Быстрая сверка УИП в рассинхроне со списком резерва ЧЗ.
 
     Один запрос списка. Если номер есть в резерве, а локально `reserved_*` —
-    статус приводится к резервному и флаг снимается. Остальные остаются
-    в рассинхроне: номера нет в резерве (нужны кодовые доказательства) или
-    локально `registered`/`closed`/`archived`, а ЧЗ всё ещё держит номер
-    в резерве (это реальный рассинхрон).
+    статус приводится к резервному и флаг снимается. Если номер есть в
+    резерве, а локально уже `registered`/`closed`/`archived` — это реальный
+    рассинхрон, оставляем администратору. Остальные УИП проверяет
+    `verify_desync_uips` методом `/party-numbers/check`; здесь регистрацию
+    по возрасту резерва больше не угадываем.
     """
     summary = {
         'is_error': False,
         'checked': 0,
         'confirmed': 0,
-        'registered': 0,
-        'with_codes': 0,
-        'not_reservable': 0,
-        'stale': 0,
-        'no_reservation_date': 0,
-        'old_reserve': 0,
         'mismatch': 0,
         'desync_cleared': 0,
         'remaining': 0,
@@ -636,7 +544,6 @@ def reconcile_desync_uips() -> dict:
         return summary
 
     from app_cz.services.party_service import get_reserved_party_numbers
-    from app_cz.services.reserve_monitor import BURN_DAYS
 
     reserved = get_reserved_party_numbers()
     if reserved is None:
@@ -649,86 +556,34 @@ def reconcile_desync_uips() -> dict:
 
     for uip in uips:
         summary['checked'] += 1
-        if uip.number not in reserved:
+        if uip.number in reserved:
             if uip.status in REGISTERED_STATUSES:
-                # Локально уже registered/closed/archived, в резерве нет —
-                # снимаем только флаг.
-                desync_cleared = _clear_desync(uip)
-                summary['desync_cleared'] += int(desync_cleared)
-                if not desync_cleared:
-                    summary['remaining'] += 1
+                summary['mismatch'] += 1
+                summary['remaining'] += 1
                 continue
-
-            has_codes = bool(uip.registration_code) or (
-                CISCode.objects
-                .filter(production_party__uip=uip)
-                .exists()
+            _status_changed, desync_cleared = set_desync_uip_reserved(
+                uip,
+                source='sync',
+                note='Сверка рассинхрона: номер числится в резерве ЧЗ',
             )
-            if (
-                not has_codes
-                and _reserve_age_allows_registration(uip, BURN_DAYS)
-                and _can_reserve_by_shelf_life(uip)
-            ):
-                # Кода нет, номера нет в резерве, резерв моложе BURN_DAYS:
-                # номер не мог сгореть — значит, его использовали.
-                status_changed, desync_cleared = _register_by_code(
-                    uip,
-                    source='sync',
-                    note=(
-                        'Сверка рассинхрона: кода нет, номера нет в резерве '
-                        f'ЧЗ, резерв моложе {BURN_DAYS} дней — УИП '
-                        'зарегистрирован'
-                    ),
-                )
-                summary['registered'] += int(status_changed)
-                summary['desync_cleared'] += int(desync_cleared)
-                if not status_changed and not desync_cleared:
-                    summary['remaining'] += 1
-            elif has_codes:
-                # Есть коды — нужен разбор по коду (/cises/info) или
-                # массовая проверка, автоматически не регистрируем.
-                summary['with_codes'] += 1
+            summary['confirmed'] += 1
+            summary['desync_cleared'] += int(desync_cleared)
+            if not desync_cleared:
                 summary['remaining'] += 1
-            elif not _can_reserve_by_shelf_life(uip):
-                # Короткий срок годности до 01.03.2027 — оставляем для
-                # ручного разбора, автоматически не регистрируем.
-                summary['not_reservable'] += 1
+        elif uip.status in REGISTERED_STATUSES:
+            # Локально уже registered/closed/archived, в резерве нет —
+            # снимаем только флаг.
+            desync_cleared = _clear_desync(uip)
+            summary['desync_cleared'] += int(desync_cleared)
+            if not desync_cleared:
                 summary['remaining'] += 1
-            else:
-                summary['stale'] += 1
-                if not uip.reservation_date:
-                    summary['no_reservation_date'] += 1
-                else:
-                    summary['old_reserve'] += 1
-                summary['remaining'] += 1
-            continue
-
-        if uip.status not in RESERVED_STATUSES:
-            # registered/closed/archived, но номер всё ещё в резерве ЧЗ:
-            # это реальный рассинхрон, автоматически статус не меняем.
-            summary['mismatch'] += 1
-            summary['remaining'] += 1
-            continue
-
-        status_changed, desync_cleared = set_desync_uip_reserved(
-            uip,
-            source='sync',
-            note='Сверка рассинхрона: номер числится в резерве ЧЗ',
-        )
-        summary['confirmed'] += 1
-        summary['desync_cleared'] += int(desync_cleared)
-        if not status_changed and not desync_cleared:
+        else:
+            # Регистрацию подтвердит verify_desync_uips по /party-numbers/check.
             summary['remaining'] += 1
 
     summary['message'] = (
         f'Сверка рассинхрона: проверено {summary["checked"]}, '
         f'подтверждено в резерве {summary["confirmed"]}, '
-        f'зарегистрировано без кодов {summary["registered"]}, '
-        f'с кодами (нужен разбор) {summary["with_codes"]}, '
-        f'не подлежат резерву по сроку {summary["not_reservable"]}, '
-        f'просрочено/без даты {summary["stale"]} '
-        f'(без даты {summary["no_reservation_date"]}, '
-        f'старше 30 дней {summary["old_reserve"]}), '
         f'обратный рассинхрон {summary["mismatch"]}, '
         f'снят флаг у {summary["desync_cleared"]}, '
         f'осталось {summary["remaining"]}'
@@ -775,8 +630,7 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
 
     # Для УИП, регистрация которых не подтверждена нанесённым кодом, проверяем
     # список резерва ЧЗ: номер в резерве → зарезервирован. Если номера нет,
-    # но кода тоже нет и резерв моложе BURN_DAYS — номер не мог сгореть,
-    # значит использован → registered.
+    # регистрацию проверяет verify_desync_uips методом /party-numbers/check.
     needs_reserve_fallback = any(
         uip.status not in REGISTERED_STATUSES
         and not (
@@ -788,7 +642,6 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
     reserved_numbers = None
     if needs_reserve_fallback:
         from app_cz.services.party_service import get_reserved_party_numbers
-        from app_cz.services.reserve_monitor import BURN_DAYS
 
         reserved_numbers = get_reserved_party_numbers()
 
@@ -821,27 +674,10 @@ def resolve_desync_uips(fetch_external: bool = True, max_uips: int = MAX_UIPS_PE
                     uip, source='sync', note=RESERVED_NOTE,
                 )
                 summary['reserved'] += int(status_changed)
-            elif (
-                not codes
-                and _reserve_age_allows_registration(uip, BURN_DAYS)
-                and _can_reserve_by_shelf_life(uip)
-            ):
-                # Кода нет, номера нет в резерве, но резерв моложе BURN_DAYS:
-                # номер не мог сгореть — значит, его использовали.
-                status_changed, desync_cleared = _register_by_code(
-                    uip,
-                    source='sync',
-                    note=(
-                        'Разбор рассинхрона: кода нет, номера нет в резерве '
-                        f'ЧЗ, резерв моложе {BURN_DAYS} дней — УИП '
-                        'зарегистрирован'
-                    ),
-                )
-                summary['registered'] += int(status_changed)
             else:
-                # Код есть, но не подтверждает регистрацию, или резерв уже
-                # мог сгореть: недостаточно данных. Автоматическую регистрацию
-                # и перерезерв здесь не делаем.
+                # Код не подтверждает регистрацию, номера нет в резерве.
+                # Регистрацию проверяет verify_desync_uips методом
+                # /party-numbers/check; здесь не угадываем.
                 summary['remaining'] += 1
                 continue
 
@@ -892,20 +728,27 @@ def resolve_desync_uip(
     return True
 
 
-def register_desync_uip(uip: UIP, source: str = 'sync', note: str = None) -> tuple:
+def register_desync_uip(
+        uip: UIP, source: str = 'sync', note: str = None, changed_by=None,
+) -> tuple:
     """
     Подтверждает регистрацию УИП без проверки кодов: `draft`/`reserved_*` →
     `registered`, у `registered`/`closed`/`archived` снимается `is_desync`.
 
-    Используется, когда регистрация следует из других признаков (например,
-    номера нет в резерве ЧЗ и зарезервировать его не удалось).
+    Используется, когда регистрация подтверждена методом ЧЗ
+    `/party-numbers/check` (партия найдена среди выпущенных).
 
     :return: (status_changed, desync_cleared)
     """
-    return _register_by_code(uip, source=source, note=note or REGISTERED_NOTE)
+    return _register_by_code(
+        uip, source=source, note=note or REGISTERED_NOTE,
+        changed_by=changed_by,
+    )
 
 
-def set_desync_uip_reserved(uip: UIP, source: str = 'sync', note: str = None) -> tuple:
+def set_desync_uip_reserved(
+        uip: UIP, source: str = 'sync', note: str = None, changed_by=None,
+) -> tuple:
     """
     Код УИП не нанесён → УИП числится зарезервированным: `draft`/`reserved_*`
     приводятся к `reserved_local`/`reserved_cz` (по формату номера), `is_desync`
@@ -913,4 +756,7 @@ def set_desync_uip_reserved(uip: UIP, source: str = 'sync', note: str = None) ->
 
     :return: (status_changed, desync_cleared)
     """
-    return _set_reserved(uip, source=source, note=note or RESERVED_NOTE)
+    return _set_reserved(
+        uip, source=source, note=note or RESERVED_NOTE,
+        changed_by=changed_by,
+    )

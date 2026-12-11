@@ -1030,8 +1030,8 @@ function showError(btn, cell, message) {
     cell.appendChild(errSpan);
 }
 
-// Проверка УИП в ЧЗ: попытка зарезервировать номер (для рассинхрона).
-// Успех — резерв был снят (номер свободен). Отказ ЧЗ — зарегистрирован.
+// Проверка УИП в ЧЗ по номеру (без резервирования).
+// Найден среди выпущенных — зарегистрирован; иначе смотрим резерв ЧЗ.
 async function checkUipInCz(btn) {
     if (btn.disabled) return;
 
@@ -1040,7 +1040,7 @@ async function checkUipInCz(btn) {
     const url = btn.dataset.url;
     const csrf = btn.dataset.csrf;
 
-    if (!confirm(`Проверить УИП ${uipNumber} в Честном Знаке (попытка резервирования)?`)) {
+    if (!confirm(`Проверить УИП ${uipNumber} в Честном Знаке?`)) {
         return;
     }
 
@@ -1086,14 +1086,14 @@ async function checkUipInCz(btn) {
         }
 
         if (result.result === 'reserved') {
-            // Номер был свободен — снова зарезервирован.
-            cell.innerHTML = '<span class="row-status success">✓ Резерв восстановлен</span>';
+            // Номер числится в резерве ЧЗ.
+            cell.innerHTML = '<span class="row-status success">✓ В резерве ЧЗ</span>';
             setTimeout(() => window.location.reload(), 1200);
             return;
         }
 
         if (result.result === 'registered') {
-            // Код нанесён в ЧЗ — регистрация подтверждена.
+            // Партия найдена среди выпущенных — регистрация подтверждена.
             cell.innerHTML = '<span class="row-status success">✓ Зарегистрирован</span>';
             setTimeout(() => window.location.reload(), 1200);
             return;

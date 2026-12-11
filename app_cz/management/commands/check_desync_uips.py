@@ -5,8 +5,8 @@ from django.core.management.base import BaseCommand
 
 class Command(BaseCommand):
     help = (
-        'Проверяет УИП в рассинхроне в ЧЗ: пытается восстановить резерв '
-        'или подтвердить регистрацию по коду/списку резерва.'
+        'Проверяет регистрацию УИП в рассинхроне в ЧЗ методом '
+        '/party-numbers/check (без резервирования).'
     )
 
     def add_arguments(self, parser):
@@ -18,19 +18,11 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        from django.db.models import Q
-        from django.utils import timezone
-
-        from app_cz.enums import SHORT_SHELF_LIFE_RESERVE_FROM
         from app_cz.services.desync_resolution import check_uip_in_cz
-        from app_cz.services.party_service import (
-            get_reserved_party_numbers,
-            uip_draft_shelf_life_days,
-        )
+        from app_cz.services.party_service import get_reserved_party_numbers
         from app_uip.models import PartyStatusChoices, UIP
 
         limit = options['limit'] or 0
-        draft_days = uip_draft_shelf_life_days()
         queryset = (
             UIP.objects
             .filter(
@@ -39,12 +31,8 @@ class Command(BaseCommand):
                     PartyStatusChoices.RESERVED_CZ,
                     PartyStatusChoices.RESERVED_LOCAL,
                 ],
-                production_date__gte=timezone.now().date(),
             )
-            .filter(
-                Q(product_sku__product__shelf_life_in_days__gt=draft_days)
-                | Q(production_date__gte=SHORT_SHELF_LIFE_RESERVE_FROM)
-            )
+            .exclude(number='')
             .order_by('updated_at')
         )
         total = queryset.count()
@@ -81,7 +69,7 @@ class Command(BaseCommand):
                 self.stdout.write(f'Проверено: {checked}')
 
         self.stdout.write(self.style.SUCCESS(
-            f'Проверено: {checked}; восстановлено в резерв: '
+            f'Проверено: {checked}; в резерве: '
             f'{counts["reserved"]}; зарегистрировано: {counts["registered"]}; '
             f'осталось в рассинхроне: {counts["desync"]}; ошибок: '
             f'{len(errors)}'
