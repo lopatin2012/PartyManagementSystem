@@ -5,6 +5,7 @@ from django.db import models
 from django.core.validators import RegexValidator
 
 from app_helper.models import UUIDModel
+from app_factory.gtin import normalize_gtin
 
 
 # ==========================================
@@ -238,12 +239,10 @@ class Product(UUIDModel):
         """
         if not self.is_set or not self.national_product_id:
             return None
-        gtin = (self.national_product.gtin or '').strip()
+        gtin = normalize_gtin(self.national_product.gtin)
         if not gtin:
             raw_data = self.national_product.raw_data or {}
-            gtin = str(raw_data.get('gtin') or '').strip()
-        if gtin.isdigit() and len(gtin) < 14:
-            gtin = gtin.zfill(14)
+            gtin = normalize_gtin(raw_data.get('gtin'))
         return gtin or None
 
     @property

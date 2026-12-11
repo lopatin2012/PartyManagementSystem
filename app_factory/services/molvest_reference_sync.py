@@ -9,6 +9,7 @@ from app_helper import external_http
 from django.db.models import Q
 from django.utils import timezone
 
+from app_factory.gtin import normalize_gtin_strict
 from app_factory.models import (
     CardStateChoices,
     Factory,
@@ -89,20 +90,6 @@ def _push_uuid(url: str, path: str, payload: dict) -> bool:
 # ==========================================
 # Вспомогательные функции.
 # ==========================================
-
-def _normalize_gtin(value) -> str | None:
-    """Приводит GTIN к 14 цифрам (EAN-13 дополняется ведущим нулём)."""
-    raw = str(value or '').strip()
-    if not raw.isdigit():
-        return None
-    if len(raw) == 14:
-        return raw
-    if len(raw) == 13:
-        return f'0{raw}'
-    if len(raw) == 8:
-        return f'{"0" * 6}{raw}'
-    return None
-
 
 def _as_int(value, default=None):
     try:
@@ -269,7 +256,7 @@ def _sync_products(url: str, factory: Factory, dry_run: bool) -> dict:
     for item in data:
         code = (item.get('code') or '').strip()
         name = (item.get('name') or '').strip()
-        gtin = _normalize_gtin(item.get('gtin'))
+        gtin = normalize_gtin_strict(item.get('gtin'))
         if not code or not name:
             summary['skipped'] += 1
             continue

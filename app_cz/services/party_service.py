@@ -22,6 +22,7 @@ from app_cz.services.suz_client import get_true_api_session_token
 from app_cz.services.code_client import send_application_report
 from app_cz.services.rate_limit import wait_suz_request
 
+from app_factory.gtin import normalize_gtin
 from app_factory.models import (
     ProductSKU, Product, PackagingLevelChoices, TypeFormationUIP,
     ProductPackaging, ProductProductionLocation, ProductGroupChoices,
@@ -255,21 +256,13 @@ def split_local_party_number(number: str) -> tuple[list[dict], str]:
     return parts, legend
 
 
-def _normalize_gtin(value: str) -> str:
-    """Приводит GTIN к 14-значному виду (13 → 14 с ведущим нулём)."""
-    value = str(value or '').strip()
-    if value.isdigit() and len(value) < 14:
-        return value.zfill(14)
-    return value
-
-
 def _products_by_gtin(gtin: str):
     """
     Продукты, у которых GTIN совпадает с потребительской упаковкой или
     собственным GTIN набора из НК.
     """
     raw = str(gtin or '').strip()
-    gtins = {raw, _normalize_gtin(raw)} - {''}
+    gtins = {raw, normalize_gtin(raw)} - {''}
     if not gtins:
         return Product.objects.none()
     return (
@@ -321,7 +314,7 @@ def _create_set_sku(gtin: str, article: str, type_formation_uip=None):
     """
     article = (article or '').strip()
     raw_gtin = str(gtin or '').strip()
-    gtin = _normalize_gtin(raw_gtin)
+    gtin = normalize_gtin(raw_gtin)
     if not article or not gtin:
         return None
 

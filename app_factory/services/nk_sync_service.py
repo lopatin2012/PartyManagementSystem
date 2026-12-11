@@ -12,6 +12,7 @@ import logging
 import math
 from typing import Dict, List, Optional
 
+from app_factory.gtin import normalize_gtin
 from app_factory.models import (
     CardStateChoices,
     NationalCatalogProduct,
@@ -145,14 +146,6 @@ def _sync_product_sku(product: Product, nk: NationalCatalogProduct) -> bool:
     return False
 
 
-def _normalize_gtin(value: str) -> str:
-    """Приводит GTIN к 14-значному формату GTIN-14."""
-    value = str(value or '').strip()
-    if value.isdigit() and len(value) < 14:
-        return value.zfill(14)
-    return value
-
-
 def _parse_nc_packagings(raw_data: Dict) -> List[Dict]:
     """Извлекает информацию об упаковках из identified_by в raw_data НК.
 
@@ -173,7 +166,7 @@ def _parse_nc_packagings(raw_data: Dict) -> List[Dict]:
     for identified in raw_data.get('identified_by') or []:
         if identified.get('type') != 'gtin':
             continue
-        gtin = _normalize_gtin(identified.get('value', ''))
+        gtin = normalize_gtin(identified.get('value', ''))
         level_name = identified.get('level', '') or ''
         multiplier = int(identified.get('multiplier') or 1) or 1
 
@@ -221,7 +214,7 @@ def get_product_set_items(product: Product) -> List[Dict]:
     for raw_item in raw_data.get('set_gtins') or []:
         if not isinstance(raw_item, dict):
             continue
-        gtin = _normalize_gtin(raw_item.get('gtin', ''))
+        gtin = normalize_gtin(raw_item.get('gtin', ''))
         if not gtin:
             continue
         try:
@@ -258,7 +251,7 @@ def get_product_set_items(product: Product) -> List[Dict]:
         .filter(national_product__gtin__in=lookup_gtins)
         .select_related('national_product')
     ):
-        gtin = _normalize_gtin(child.national_product.gtin)
+        gtin = normalize_gtin(child.national_product.gtin)
         if gtin:
             products_by_gtin.setdefault(gtin, child)
     for item in items:
@@ -350,7 +343,7 @@ def sync_nk_to_products(
         raw_data = nk.raw_data or {}
         is_set = bool(raw_data.get('is_set') or raw_data.get('is_kit'))
         raw_set_gtin = (nk.gtin or '').strip()
-        set_gtin = _normalize_gtin(nk.gtin)
+        set_gtin = normalize_gtin(nk.gtin)
         packagings_data = _parse_nc_packagings(raw_data)
         if (
             is_set

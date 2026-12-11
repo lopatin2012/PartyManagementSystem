@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
 
+from app_factory.gtin import normalize_gtin, normalize_gtin_strict
 from app_factory.models import (
     CardStateChoices,
     Factory,
@@ -52,6 +53,31 @@ def create_sku_with_line(factory, article, gtin):
         line=factory.workshop_set.first().line_set.first(),
     )
     return product, sku
+
+
+class GtinNormalizationTests(SimpleTestCase):
+    """Единая нормализация GTIN для НК и Молвеста."""
+
+    def test_normalize_gtin_pads_short_digit_values(self):
+        self.assertEqual(normalize_gtin('4601751029270'), '04601751029270')
+        self.assertEqual(normalize_gtin(' 4601751029270 '), '04601751029270')
+        self.assertEqual(normalize_gtin('04601751029270'), '04601751029270')
+
+    def test_normalize_gtin_keeps_invalid_values(self):
+        self.assertEqual(normalize_gtin(''), '')
+        self.assertEqual(normalize_gtin(None), '')
+        self.assertEqual(normalize_gtin('abc'), 'abc')
+
+    def test_strict_accepts_only_8_13_and_14_digits(self):
+        self.assertEqual(
+            normalize_gtin_strict('4601751029270'), '04601751029270',
+        )
+        self.assertEqual(
+            normalize_gtin_strict('12345678'), '00000012345678',
+        )
+        self.assertIsNone(normalize_gtin_strict('123'))
+        self.assertIsNone(normalize_gtin_strict('123456789012345'))
+        self.assertIsNone(normalize_gtin_strict('abc'))
 
 
 class ProductActivitySyncTests(TestCase):
