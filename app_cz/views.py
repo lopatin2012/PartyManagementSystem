@@ -29,7 +29,8 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 
 from app_cz.serializers import (
-    CISCodeSerializer, UIPSerializer, ProductionPartySerializer, GenerateUIPSerializer
+    CISCodeSerializer, UIPSerializer, ProductionPartySerializer, GenerateUIPSerializer,
+    GenerateUIPByTypeSerializer,
 )
 from app_cz.models import CISCode, SUZAccount
 from app_cz.services.suz_client import get_true_api_auth_key, refresh_suz_dynamic_token
@@ -723,6 +724,96 @@ def api_generate_uip(request):
     if result.get('is_error'):
         return Response(result, status=status.HTTP_400_BAD_REQUEST)
 
+    return Response(result, status=status.HTTP_200_OK)
+
+
+@extend_schema(
+    tags=['Честный Знак'],
+    summary="Генерация УИП по явно заданному типу",
+    request=GenerateUIPByTypeSerializer,
+    responses={
+        200: OpenApiTypes.OBJECT,
+        400: OpenApiTypes.OBJECT,
+        404: OpenApiTypes.OBJECT
+    }
+)
+@api_view(['POST'])
+def api_generate_uip_by_type(request):
+    """
+    Внешний API генерации УИП по типу, переданному в запросе.
+
+    Нужен, когда один SKU должен получить УИП другого типа (например, тип
+    переопределён для линии в Молвесте). Тип SKU в СУП не меняется и
+    обратно в Молвест не синхронизируется — в отличие от generate-uip.
+    """
+    serializer = GenerateUIPByTypeSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {
+                'is_error': True,
+                'message_error': serializer.errors
+            },
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    data = serializer.validated_data
+    requested_type = int(data['type_formation_uip'])
+
+    # Тип влияет только на локальный формат; для mode=cz номер формирует ЧЗ
+    # в своём формате, и переопределение типа было бы проигнорировано.
+    if data['mode'] != 'local':
+        return Response(
+            {
+                'is_error': True,
+                'message': (
+                    'generate-uip-by-type поддерживает только mode=local: '
+                    'в mode=cz номер партии формирует Честный Знак, '
+                    'поэтому кастомный тип и партия не применяются.'
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    # Для нового SKU (набора) тип сохранится при создании; у существующего
+    # SKU тип не меняется.
+    product_sku, _activated = find_or_activate_sku_for_task(
+        article=data.get('article'),
+        gtin=data.get('gtin'),
+        type_formation_uip=requested_type,
+    )
+
+    if not product_sku:
+        logger.error(
+            f"Критическая ошибка. Отсутствует запрошенный продукт: {data.get('article')}",
+            exc_info=True
+        )
+        return Response(
+            {
+                'is_error': True,
+                'message': 'Продукт не найден или неактивен.'
+            },
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    # Намеренно не вызываем sync_uip_type_on_request: переопределение типа
+    # действует только на этот запрос и не меняет глобальный тип SKU.
+    result = generate_uip(
+        product_sku=product_sku,
+        production_date=data['production_date'],
+        mode=data['mode'],
+        party=data.get('party') or '000',
+        is_external_service=True,
+        skip_cz=data.get('skip_cz'),
+        type_formation_uip=requested_type,
+    )
+
+    if result.get('is_error'):
+        return Response(result, status=status.HTTP_400_BAD_REQUEST)
+
+    # Возвращаем оба типа: запрошенный и фактический тип SKU — клиент
+    # может сверить номер с ожидаемым.
+    result['type_formation_uip'] = requested_type
+    result['sku_type_formation_uip'] = product_sku.type_formation_uip
     return Response(result, status=status.HTTP_200_OK)
 
 

@@ -83,6 +83,11 @@ urlpatterns = [
 
     # Для общения с другими модулями.
     path('api/v1/generate-uip/', view=views.api_generate_uip, name='generate-uip'),
+    path(
+        'api/v1/generate-uip-by-type/',
+        view=views.api_generate_uip_by_type,
+        name='generate-uip-by-type',
+    ),
 
     # ==========================================
     # Интерфейсные API-методы

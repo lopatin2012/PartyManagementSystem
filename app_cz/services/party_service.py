@@ -2590,6 +2590,7 @@ def generate_uip(
         is_external_service: bool = False,
         target_status: str = None,
         skip_cz: bool = None,
+        type_formation_uip: int = None,
 ) -> dict:
     """
     Точка входа генерации УИП внутри сервиса.
@@ -2601,6 +2602,9 @@ def generate_uip(
     :param target_status: Переопределить статус создаваемого УИП.
     :param skip_cz: Не взаимодействовать с ЧЗ (черновик, только для local).
                     None — берётся из настройки UIP_DRAFT_MODE.
+    :param type_formation_uip: Явный тип формирования УИП для этого запроса.
+        None — используется тип SKU (штатное поведение). Переопределение
+        не меняет `ProductSKU.type_formation_uip` и не синхронизирует тип.
     """
 
     if not product_sku:
@@ -2615,13 +2619,17 @@ def generate_uip(
 
     article = product_sku.article
     gtin = product_sku.product.consumer_gtin
-    type_formation_uip = product_sku.type_formation_uip
+    effective_type = (
+        product_sku.type_formation_uip
+        if type_formation_uip is None
+        else type_formation_uip
+    )
 
     if mode == 'local':
         return _generate_local_uip(
             article, gtin, production_date,
             is_external_service, party, target_status, skip_cz,
-            type_formation_uip,
+            effective_type,
             force_reserve=should_reserve_in_cz(
                 product_sku, production_date,
             ),
