@@ -29,6 +29,38 @@ class _UIPStatusFlagsMixin:
     def get_is_reserved(self, obj):
         return self._get_flag(obj, 'is_reserved')
 
+    @extend_schema_field(serializers.CharField)
+    def get_status_description(self, obj):
+        """Готовое человекочитаемое описание статуса для внешних систем."""
+        is_registered = self.get_is_registered(obj)
+        is_reserved = self.get_is_reserved(obj)
+
+        if obj.status == PartyStatusChoices.DRAFT:
+            return 'УИП в статусе «Черновик» и не зарезервирован в ЧЗ.'
+        if obj.status == PartyStatusChoices.DELETED:
+            return 'УИП удалён: срок резерва истёк или регистрация не выполнена.'
+        if obj.status in (
+                PartyStatusChoices.RESERVED_CZ,
+                PartyStatusChoices.RESERVED_LOCAL,
+        ):
+            if is_registered:
+                return (
+                    'УИП уже зарегистрирован в ГИС МТ, но локальный статус '
+                    'ещё не обновлён.'
+                )
+            if is_reserved:
+                return 'УИП зарезервирован в ЧЗ, но ещё не зарегистрирован.'
+            return (
+                'УИП не найден в резерве ЧЗ; регистрация не подтверждена.'
+            )
+        if obj.status == PartyStatusChoices.REGISTERED:
+            return 'УИП зарегистрирован в ГИС МТ.'
+        if obj.status == PartyStatusChoices.CLOSED:
+            return 'УИП зарегистрирован в ГИС МТ; партия закрыта.'
+        if obj.status == PartyStatusChoices.ARCHIVED:
+            return 'УИП зарегистрирован в ГИС МТ; партия в архиве.'
+        return obj.get_status_display()
+
 
 class UIPStatusSerializer(serializers.ModelSerializer):
     """Сериализатор для статуса одного УИП."""
@@ -67,13 +99,15 @@ class UIPStatusSerializer(serializers.ModelSerializer):
 
 
 class UIPStatusV2Serializer(_UIPStatusFlagsMixin, UIPStatusSerializer):
-    """Статус УИП (v2): дополнительно is_registered и is_reserved."""
+    """Статус УИП (v2): описание, is_registered и is_reserved."""
 
+    status_description = serializers.SerializerMethodField()
     is_registered = serializers.SerializerMethodField()
     is_reserved = serializers.SerializerMethodField()
 
     class Meta(UIPStatusSerializer.Meta):
         fields = UIPStatusSerializer.Meta.fields + [
+            'status_description',
             'is_registered',
             'is_reserved',
         ]
@@ -129,13 +163,15 @@ class UIPActiveListSerializer(serializers.ModelSerializer):
 
 
 class UIPActiveListV2Serializer(_UIPStatusFlagsMixin, UIPActiveListSerializer):
-    """Список УИП (v2): дополнительно is_registered и is_reserved."""
+    """Список УИП (v2): описание, is_registered и is_reserved."""
 
+    status_description = serializers.SerializerMethodField()
     is_registered = serializers.SerializerMethodField()
     is_reserved = serializers.SerializerMethodField()
 
     class Meta(UIPActiveListSerializer.Meta):
         fields = UIPActiveListSerializer.Meta.fields + [
+            'status_description',
             'is_registered',
             'is_reserved',
         ]

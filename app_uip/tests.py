@@ -1203,6 +1203,7 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertTrue(data['is_registered'])
         self.assertFalse(data['is_reserved'])
         self.assertTrue(data['is_active'])
+        self.assertIn('зарегистрирован в ГИС МТ', data['status_description'])
         # registered/closed/archived не требуют запроса в ЧЗ,
         # но список резерва проверяется всегда.
         mock_check.assert_not_called()
@@ -1221,8 +1222,10 @@ class UIPStatusV2EndpointTests(TestCase):
             response = self.client.get(f'{self.URL}{self.NUMBER}/')
 
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()['is_registered'])
-        self.assertTrue(response.json()['is_reserved'])
+        data = response.json()
+        self.assertFalse(data['is_registered'])
+        self.assertTrue(data['is_reserved'])
+        self.assertIn('зарезервирован в ЧЗ', data['status_description'])
 
     def test_closed_and_archived_are_registered(self):
         for status_value in (
@@ -1269,6 +1272,7 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertFalse(data['is_active'])
         self.assertFalse(data['is_registered'])
         self.assertFalse(data['is_reserved'])
+        self.assertIn('Черновик', data['status_description'])
         self.assertTrue(data['detail'])
 
     def test_missing_uip_returns_404(self):
@@ -1284,6 +1288,7 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertIsNone(data['status'])
         self.assertFalse(data['is_registered'])
         self.assertFalse(data['is_reserved'])
+        self.assertIn('не найден', data['status_description'])
         mock_check.assert_not_called()
 
     def test_reserved_uses_cz_reserve_list(self):
@@ -1469,6 +1474,10 @@ class UIPStatusV2EndpointTests(TestCase):
         self.assertEqual(data['count'], 1)
         self.assertTrue(data['result'][0]['is_registered'])
         self.assertFalse(data['result'][0]['is_reserved'])
+        self.assertIn(
+            'зарегистрирован в ГИС МТ',
+            data['result'][0]['status_description'],
+        )
         # Список не проверяет is_registered в ЧЗ, но резерв сверяет.
         mock_check.assert_not_called()
         self.mock_reserved.assert_called_once_with()
