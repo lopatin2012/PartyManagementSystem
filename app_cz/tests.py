@@ -2001,6 +2001,107 @@ class GenerateUipTypeSyncTests(TestCase):
         self.assertIn('5 цифр', response.json()['message'])
 
 
+class GenerateUipByTypeEndpointTests(TestCase):
+    """generate-uip-by-type: тип действует на один запрос и не меняет SKU."""
+
+    def setUp(self):
+        self.sku = _create_sku()
+        self.sku.type_formation_uip = TypeFormationUIP.party_end.value
+        self.sku.save(update_fields=['type_formation_uip'])
+        self.url = '/cz/api/v1/generate-uip-by-type/'
+
+    def _post(self, type_value, party='', **extra):
+        body = {
+            'gtin': self.sku.product.consumer_gtin,
+            'article': self.sku.article,
+            'production_date': '2026-01-15',
+            'mode': 'local',
+            'skip_cz': True,
+        }
+        if type_value is not None:
+            body['type_formation_uip'] = type_value
+        if party:
+            body['party'] = party
+        body.update(extra)
+        return self.client.post(
+            self.url, body, content_type='application/json',
+        )
+
+    def test_generates_by_requested_type_and_keeps_sku_type(self):
+        """«НатураПРО» по запросу, тип SKU остаётся «партия в конце»."""
+        with patch(
+            'app_factory.services.product_activity_sync.push_product_uip_type',
+        ) as mock_push:
+            response = self._post(TypeFormationUIP.natura.value, party='2635798')
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        data = response.json()
+        self.assertTrue(data['number'].endswith('-2635798'))
+        self.assertEqual(
+            data['type_formation_uip'], TypeFormationUIP.natura.value,
+        )
+        self.assertEqual(
+            data['sku_type_formation_uip'],
+            TypeFormationUIP.party_end.value,
+        )
+        self.sku.refresh_from_db()
+        self.assertEqual(
+            self.sku.type_formation_uip,
+            TypeFormationUIP.party_end.value,
+        )
+        mock_push.assert_not_called()
+        self.assertTrue(UIP.objects.filter(number=data['number']).exists())
+
+    def test_accepts_extra_sku_code_from_molvest(self):
+        """Лишнее поле sku_code (совместимость со старым клиентом) не мешает."""
+        response = self._post(
+            TypeFormationUIP.general.value,
+            sku_code=self.sku.article,
+        )
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        self.assertFalse(response.json()['is_error'])
+
+    def test_type_is_required(self):
+        response = self._post(None)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('type_formation_uip', response.json()['message_error'])
+
+    def test_unknown_type_is_rejected(self):
+        response = self._post(99)
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_short_natura_party_returns_400(self):
+        response = self._post(TypeFormationUIP.natura.value, party='123')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(response.json()['is_error'])
+
+    def test_cz_mode_is_rejected(self):
+        """Тип применяется только к локальному формату, mode=cz не поддержан."""
+        response = self._post(TypeFormationUIP.general.value, mode='cz')
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('mode=local', response.json()['message'])
+
+    def test_unknown_product_returns_404(self):
+        response = self.client.post(
+            self.url,
+            {
+                'article': 'NOPE-404',
+                'production_date': '2026-01-15',
+                'mode': 'local',
+                'skip_cz': True,
+                'type_formation_uip': TypeFormationUIP.general.value,
+            },
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+
 class GenerateUipSetTests(TestCase):
     """Внешний generate-uip поддерживает набор: GTIN из НК, SKU из 1С."""
 

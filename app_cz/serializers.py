@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from app_cz.models import CISCode
 from app_cz.enums import TypeProduct
+from app_factory.models import TypeFormationUIP
 from app_uip.models import UIP, ProductionParty
 
 
@@ -647,6 +648,24 @@ class GenerateUIPSerializer(serializers.Serializer):
         if not attrs.get('article') and not attrs.get('gtin'):
             raise serializers.ValidationError('Укажите article или gtin.')
         return attrs
+
+class GenerateUIPByTypeSerializer(GenerateUIPSerializer):
+    """
+    Запрос УИП с явным типом формирования.
+
+    В отличие от `GenerateUIPSerializer`, тип обязателен и применяется
+    к генерации номера, а не сверяется с типом SKU. Тип самого SKU
+    не меняется, синхронизация типа в Молвест не выполняется.
+    """
+
+    type_formation_uip = serializers.ChoiceField(
+        choices=TypeFormationUIP.choices,
+        help_text=(
+            'Желаемый тип формирования УИП. Применяется только к этому '
+            'запросу и не меняет тип SKU.'
+        ),
+    )
+
 
 class ReserveDraftUIPSerializer(serializers.Serializer):
     """Запрос резервирования черновой УИП в Честном Знаке."""

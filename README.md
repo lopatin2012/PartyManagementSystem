@@ -227,6 +227,13 @@ python manage.py test app_uip.tests.ReserveAccumulationTests.test_generate_count
    Для набора в `gtin` передаётся GTIN набора из НК, в `article` — артикул
    набора из 1С. Если такого SKU ещё нет, он создаётся автоматически по
    карточке набора; УИП формируется по GTIN набора.
+   Если нужен УИП **другого типа** для того же SKU (например, тип переопределён
+   для линии), используется `POST /cz/api/v1/generate-uip-by-type/`:
+   `type_formation_uip` обязателен, применяется только к этому запросу,
+   тип SKU не меняется. Метод работает только с `mode=local`: в `mode=cz`
+   номер партии формирует Честный Знак, поэтому кастомный тип и партия
+   не применяются. В ответе дополнительно возвращаются
+   `type_formation_uip` (запрошенный) и `sku_type_formation_uip` (фактический).
 2. Внешний сервис периодически «пушит» данные задания в приёмник: `POST /cz/api/tasks/receive/` (поля модели Task: `uuid_str`, `uuid_uip`, `party`, `uip`, `status`, `start_work`, `end_work`, `date_work`, `date_marking`, `date_expiration`, `plan_amount`, `amount` и др.). Задание создаётся/обновляется как производственная партия, УИП привязывается по номеру (`uip`) или по id (`uuid_uip`).
 3. Наш сервис периодически забирает коды маркировки из внешнего сервиса по заданию: `GET http://<ip>:<port>/codes/api/get_codes_by_task/?task_id=...`.
 
@@ -240,6 +247,8 @@ python manage.py test app_uip.tests.ReserveAccumulationTests.test_generate_count
 
 **API:**
 
+- `POST /cz/api/v1/generate-uip/` — генерация УИП по типу SKU (при расхождении типа синхронизирует тип в Молвест).
+- `POST /cz/api/v1/generate-uip-by-type/` — генерация УИП по явно заданному типу без изменения типа SKU.
 - `POST /cz/api/tasks/receive/` — приёмник задания из внешнего сервиса.
 - `POST /cz/api/tasks/sync-codes/` — ручная синхронизация кодов задания (админ).
 - `POST /cz/api/codes/sync-task/` — синхронизация кодов с явным указанием URL/задания (админ).
