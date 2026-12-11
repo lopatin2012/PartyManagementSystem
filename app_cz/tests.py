@@ -1257,6 +1257,19 @@ class CleanupExpiredReservedNoDateTests(TestCase):
         uip.refresh_from_db()
         self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
 
+    def test_exactly_30_days_reservation_deleted(self):
+        from app_scheduler.tasks import cleanup_expired_reserved_uips_task
+
+        uip = self._uip()
+        uip.reservation_date = timezone.now().date() - timedelta(days=30)
+        uip.save(update_fields=['reservation_date'])
+
+        cleanup_expired_reserved_uips_task.func()
+
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.DELETED)
+        self.assertFalse(uip.is_desync)
+
     def test_existing_deleted_desync_cleared_with_log(self):
         from app_scheduler.tasks import cleanup_expired_reserved_uips_task
         from app_uip.models import UIPStatusLog
@@ -1379,6 +1392,26 @@ class VerifyDesyncUipsTests(TestCase):
         uip.refresh_from_db()
         self.assertTrue(uip.is_desync)
 
+    def test_not_found_burned_uip_deleted(self):
+        uip = self._uip(
+            reservation_date=timezone.now().date() - timedelta(days=30),
+        )
+
+        result, _check = self._verify(
+            {
+                'is_error': False,
+                'registered': {uip.number: False},
+                'details': {},
+            },
+            reserved=set(),
+        )
+
+        self.assertEqual(result['deleted'], 1)
+        self.assertEqual(result['desync'], 0)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.DELETED)
+        self.assertFalse(uip.is_desync)
+
     def test_check_error_keeps_desync(self):
         uip = self._uip()
 
@@ -1393,6 +1426,24 @@ class VerifyDesyncUipsTests(TestCase):
         self.assertEqual(result['errors'], 1)
         self.assertEqual(result['desync'], 1)
         uip.refresh_from_db()
+        self.assertTrue(uip.is_desync)
+
+    def test_check_error_does_not_delete_burned_uip(self):
+        uip = self._uip(
+            reservation_date=timezone.now().date() - timedelta(days=30),
+        )
+
+        result, _check = self._verify({
+            'is_error': True,
+            'message_error': 'Сервис ЧЗ недоступен',
+            'registered': {},
+            'details': {},
+        })
+
+        self.assertEqual(result['deleted'], 0)
+        self.assertEqual(result['desync'], 1)
+        uip.refresh_from_db()
+        self.assertEqual(uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(uip.is_desync)
 
     def test_reserve_list_unavailable_still_registers_found(self):
@@ -4311,6 +4362,27 @@ class CheckUipCzEndpointTests(TestCase):
         self.uip.refresh_from_db()
         self.assertEqual(self.uip.status, PartyStatusChoices.RESERVED_LOCAL)
         self.assertTrue(self.uip.is_desync)
+
+    def test_not_found_burned_uip_deleted(self):
+        self.uip.reservation_date = timezone.now().date() - timedelta(days=30)
+        self.uip.save(update_fields=['reservation_date'])
+
+        response = self._post(
+            {
+                'is_error': False,
+                'registered': {self.NUMBER: False},
+                'details': {},
+            },
+            reserved_numbers=set(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertFalse(body['is_error'])
+        self.assertEqual(body['result'], 'deleted')
+        self.uip.refresh_from_db()
+        self.assertEqual(self.uip.status, PartyStatusChoices.DELETED)
+        self.assertFalse(self.uip.is_desync)
 
     def test_check_error_keeps_desync(self):
         response = self._post({
