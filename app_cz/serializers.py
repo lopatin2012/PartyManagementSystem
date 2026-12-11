@@ -606,11 +606,14 @@ class GenerateUIPSerializer(serializers.Serializer):
     """Генерация одного УИП по запросу извне."""
     article = serializers.CharField(
         max_length=100, required=False, allow_blank=True,
-        help_text='Артикул продукта'
+        help_text='Артикул продукта или набора (SKU из 1С)'
     )
     gtin = serializers.CharField(
         max_length=14, required=False, allow_blank=True,
-        help_text='GTIN потребительской упаковки'
+        help_text=(
+            'GTIN продукта, потребительской упаковки или набора. Для набора '
+            'SKU создаётся автоматически по артикулу, если его ещё нет.'
+        )
     )
     production_date = serializers.DateField(
         help_text='Дата производства (ГГГГ-ММ-ДД)'

@@ -49,6 +49,13 @@
                 <span class="readonly-value">{{ product.get_card_status_display }}</span>
             </div>
 
+            {% if is_set %}
+            <div class="readonly-field">
+                <span class="readonly-label">GTIN набора:</span>
+                <span class="readonly-value mono">{{ product.set_gtin|default:"—" }}</span>
+            </div>
+            {% endif %}
+
             <button type="submit" class="btn-primary">Сохранить</button>
         </form>
     </section>
@@ -176,13 +183,40 @@
             </div>
         {% empty %}
             {% if is_set %}
-                <p class="muted">Это набор; номенклатура ведётся у вложенных товаров.</p>
+                <p class="muted">У набора нет номенклатуры. Добавьте артикул из 1С.</p>
             {% else %}
                 <p class="muted">У продукта нет номенклатуры.</p>
             {% endif %}
         {% endfor %}
+
+        <details class="add-sku-block" {% if not sku_rows %}open{% endif %}>
+            <summary>Добавить номенклатуру (SKU)</summary>
+            <form method="post" class="edit-form">
+                {% csrf_token %}
+                <input type="hidden" name="target" value="sku_new">
+
+                <label>Артикул из 1С:
+                    <input type="text" name="article" maxlength="100" required>
+                </label>
+
+                <label>Тип формирования УИП:
+                    <select name="type_formation_uip">
+                        {% for value, label in type_choices %}
+                            <option value="{{ value }}" {% if value == 1 %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+
+                <label>Резерв УИП, дней:
+                    <input type="number" name="reserve_days" min="0" value="5">
+                </label>
+
+                <button type="submit" class="btn-secondary">Добавить</button>
+            </form>
+        </details>
     </section>
 
+    {% if not is_set %}
     <!-- УПАКОВКИ -->
     <section class="card">
         <h2>Упаковки (GTIN)</h2>
@@ -219,5 +253,6 @@
             <p class="muted">У продукта нет упаковок.</p>
         {% endfor %}
     </section>
+    {% endif %}
 </div>
 {% endblock %}

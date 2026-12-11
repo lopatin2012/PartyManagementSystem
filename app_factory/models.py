@@ -221,18 +221,53 @@ class Product(UUIDModel):
         return f'{product_name}'
 
     @property
-    def consumer_gtin(self):
-        """Быстрый доступ к GTIN потребительской упаковки (уровень 1)"""
-        packaging = self.packagings.filter(level=PackagingLevelChoices.UNIT).first()
-        return packaging.gtin if packaging else None
-
-    @property
     def is_set(self) -> bool:
         """Является ли продукт набором/комплектом по карточке НК."""
         if not self.national_product_id:
             return False
         raw_data = self.national_product.raw_data or {}
         return bool(raw_data.get('is_set') or raw_data.get('is_kit'))
+
+    @property
+    def set_gtin(self) -> str | None:
+        """
+        GTIN набора/комплекта из карточки НК.
+
+        У набора это собственный идентификатор товара, а не потребительская
+        упаковка. Приводим 13-значный GTIN к 14-значному формату.
+        """
+        if not self.is_set or not self.national_product_id:
+            return None
+        gtin = (self.national_product.gtin or '').strip()
+        if not gtin:
+            raw_data = self.national_product.raw_data or {}
+            gtin = str(raw_data.get('gtin') or '').strip()
+        if gtin.isdigit() and len(gtin) < 14:
+            gtin = gtin.zfill(14)
+        return gtin or None
+
+    @property
+    def consumer_gtin(self):
+        """
+        GTIN для формирования УИП и заказа кодов.
+
+        У набора — собственный GTIN набора из НК (потребительской упаковки
+        у набора нет). У обычного продукта — GTIN потребительской упаковки
+        (уровень 1). Перебираем prefetch-кэш, чтобы не делать запрос на
+        каждый вызов в списках.
+        """
+        if self.is_set:
+            gtin = self.set_gtin
+            if gtin:
+                return gtin
+        packaging = next(
+            (
+                item for item in self.packagings.all()
+                if item.level == PackagingLevelChoices.UNIT
+            ),
+            None,
+        )
+        return packaging.gtin if packaging else None
 
 
 class ProductPackaging(UUIDModel):

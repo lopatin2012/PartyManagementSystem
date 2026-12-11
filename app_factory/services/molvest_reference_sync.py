@@ -6,6 +6,7 @@ from datetime import timedelta
 import requests
 
 from app_helper import external_http
+from django.db.models import Q
 from django.utils import timezone
 
 from app_factory.models import (
@@ -284,8 +285,11 @@ def _sync_products(url: str, factory: Factory, dry_run: bool) -> dict:
             existing = Product.objects.filter(name=name).first()
         if existing is None and gtin:
             existing = Product.objects.filter(
-                packagings__gtin=gtin,
-                packagings__level=PackagingLevelChoices.UNIT,
+                Q(
+                    packagings__gtin=gtin,
+                    packagings__level=PackagingLevelChoices.UNIT,
+                )
+                | Q(national_product__gtin=gtin)
             ).first()
 
         if existing:

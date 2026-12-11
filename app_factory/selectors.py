@@ -9,34 +9,48 @@ from app_factory.models import Product, ProductPackaging, PackagingLevelChoices
 
 def get_products_with_gtin_map() -> Dict[UUID, Dict[int, str]]:
     """Возвращает словарь: {product_id: {level: gtin, ...}}"""
-    products = Product.objects.filter(is_active=True).prefetch_related(
-        Prefetch('packagings', queryset=ProductPackaging.objects.filter(is_active=True))
+    products = (
+        Product.objects.filter(is_active=True)
+        .select_related('national_product')
+        .prefetch_related(
+            Prefetch(
+                'packagings',
+                queryset=ProductPackaging.objects.filter(is_active=True),
+            )
+        )
     )
 
     gtin_map = {}
     for product in products:
-        gtin_map[product.id] = {
+        levels = {
             p.level: p.gtin for p in product.packagings.all()
         }
+        if product.is_set and product.set_gtin:
+            levels.setdefault(PackagingLevelChoices.UNIT, product.set_gtin)
+        gtin_map[product.id] = levels
     return gtin_map
 
 def get_product_consumer_gtin(product_id: UUID) -> Optional[str]:
-    """Возвращает GTIN потребительской упаковки для одного продукта."""
-    product = Product.objects.filter(id=product_id, is_active=True).prefetch_related(
-        Prefetch(
-            'packagings',
-            queryset=ProductPackaging.objects.filter(
-                is_active=True,
-                level=PackagingLevelChoices.UNIT
+    """Возвращает GTIN для УИП: у набора — GTIN набора, иначе уровень 1."""
+    product = (
+        Product.objects.filter(id=product_id, is_active=True)
+        .select_related('national_product')
+        .prefetch_related(
+            Prefetch(
+                'packagings',
+                queryset=ProductPackaging.objects.filter(
+                    is_active=True,
+                    level=PackagingLevelChoices.UNIT,
+                ),
             )
         )
-    ).first()
+        .first()
+    )
 
     if not product:
         return None
 
-    packaging = product.packagings.first()
-    return packaging.gtin if packaging else None
+    return product.consumer_gtin
 
 
 def sku_link_priority(sku) -> int:

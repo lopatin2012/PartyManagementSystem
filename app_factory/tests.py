@@ -7,7 +7,7 @@
 и деактивирует SKU, отсутствующие в списке или помеченные `active=false`.
 """
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
 
@@ -531,6 +531,72 @@ class NationalCatalogSetShelfLifeTests(TestCase):
         )
         self.assertEqual(set_product.shelf_life_in_days, 30)
         self.assertGreaterEqual(result['products_created'], 3)
+
+
+class ProductAdminSetTests(TestCase):
+    """В админке набор не показывает упаковки, но показывает GTIN набора."""
+
+    def setUp(self):
+        from django.test import RequestFactory
+
+        self.request = RequestFactory().get('/admin/')
+        self.request.user = Mock(is_active=True, is_staff=True, is_superuser=True)
+        self.request.user.has_perm.return_value = True
+
+        self.nk = NationalCatalogProduct.objects.create(
+            good_id=700201,
+            gtin='04601751030566',
+            name='Набор',
+            raw_data={'is_set': True},
+        )
+        self.product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Набор',
+            shelf_life_in_days=25,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+            national_product=self.nk,
+        )
+
+    def test_set_hides_packaging_inline_and_shows_gtin(self):
+        from django.contrib import admin
+
+        from app_factory.admin import ProductAdmin
+
+        model_admin = ProductAdmin(Product, admin.site)
+
+        self.assertEqual(model_admin.get_inlines(self.request, self.product), [])
+        self.assertIn(
+            'set_gtin_display',
+            model_admin.get_fields(self.request, self.product),
+        )
+        self.assertIn(
+            'set_gtin_display',
+            model_admin.get_readonly_fields(self.request, self.product),
+        )
+
+    def test_packaging_admin_hides_set_gtin(self):
+        from django.contrib import admin
+
+        from app_factory.admin import ProductPackagingAdmin
+
+        ProductPackaging.objects.create(
+            product=self.product,
+            level=PackagingLevelChoices.UNIT,
+            gtin='04601751030566',
+            quantity_inside=1,
+        )
+        model_admin = ProductPackagingAdmin(ProductPackaging, admin.site)
+        queryset = model_admin.get_queryset(self.request)
+
+        self.assertFalse(queryset.filter(product=self.product).exists())
+        packaging = ProductPackaging.objects.get(product=self.product)
+        self.assertFalse(
+            model_admin.has_change_permission(self.request, packaging),
+        )
+        self.assertFalse(
+            model_admin.has_delete_permission(self.request, packaging),
+        )
 
 
 class ProductSkuAdminTypeChoicesTests(SimpleTestCase):

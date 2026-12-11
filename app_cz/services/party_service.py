@@ -11,7 +11,7 @@ from app_helper import external_http
 from uuid_utils import uuid7
 from django.conf import settings
 from django.utils import timezone
-from django.db.models import ObjectDoesNotExist, Prefetch
+from django.db.models import ObjectDoesNotExist, Prefetch, Q
 from django.db import transaction
 from django.utils.dateparse import parse_datetime, parse_date
 
@@ -26,6 +26,7 @@ from app_factory.models import (
     ProductSKU, Product, PackagingLevelChoices, TypeFormationUIP,
     ProductPackaging, ProductProductionLocation, ProductGroupChoices,
 )
+from app_factory.services.nk_sync_service import get_effective_shelf_life_days
 
 # Валидные товарные группы для резервирования в ЧЗ (без «не выбрана»).
 VALID_PRODUCT_GROUPS = {
@@ -86,7 +87,7 @@ def should_reserve_in_cz(product_sku, production_date=None) -> bool:
     Принудительный резерв (`skip_cz=False`, в т.ч. задание
     «Молвест.Маркировка») решается вызывающим кодом и важнее этого правила.
     """
-    if product_sku.product.shelf_life_in_days > uip_draft_shelf_life_days():
+    if get_effective_shelf_life_days(product_sku.product) > uip_draft_shelf_life_days():
         return True
     if production_date is None:
         return False
@@ -254,36 +255,120 @@ def split_local_party_number(number: str) -> tuple[list[dict], str]:
     return parts, legend
 
 
+def _normalize_gtin(value: str) -> str:
+    """Приводит GTIN к 14-значному виду (13 → 14 с ведущим нулём)."""
+    value = str(value or '').strip()
+    if value.isdigit() and len(value) < 14:
+        return value.zfill(14)
+    return value
+
+
+def _products_by_gtin(gtin: str):
+    """
+    Продукты, у которых GTIN совпадает с потребительской упаковкой или
+    собственным GTIN набора из НК.
+    """
+    raw = str(gtin or '').strip()
+    gtins = {raw, _normalize_gtin(raw)} - {''}
+    if not gtins:
+        return Product.objects.none()
+    return (
+        Product.objects
+        .filter(
+            Q(
+                packagings__gtin__in=gtins,
+                packagings__level=PackagingLevelChoices.UNIT,
+            )
+            | Q(national_product__gtin__in=gtins)
+        )
+        .distinct()
+        .select_related('national_product')
+        .prefetch_related('skus')
+    )
+
+
 def find_sku_by_gtin(gtin: str):
-    """Ищет активный SKU по GTIN потребительской упаковки."""
-    product = Product.objects.filter(
-        packagings__gtin=gtin,
-        packagings__level=PackagingLevelChoices.UNIT,
-        is_active=True,
-    ).first()
-
-    if not product:
-        return None
-
-    skus = prefer_linked_skus(product.skus.filter(is_active=True))
-    return skus[0] if skus else None
+    """Ищет активный SKU по GTIN упаковки или по GTIN набора."""
+    for product in _products_by_gtin(gtin):
+        if not product.is_active:
+            continue
+        skus = [
+            sku for sku in product.skus.all()
+            if sku.is_active
+        ]
+        skus = prefer_linked_skus(skus)
+        if skus:
+            return skus[0]
+    return None
 
 
 def find_any_sku_by_gtin(gtin: str):
     """Ищет SKU по GTIN без фильтра активности (для внешних заданий)."""
-    product = Product.objects.filter(
-        packagings__gtin=gtin,
-        packagings__level=PackagingLevelChoices.UNIT,
-    ).first()
+    for product in _products_by_gtin(gtin):
+        skus = prefer_linked_skus(list(product.skus.all()))
+        if skus:
+            return skus[0]
+    return None
 
-    if not product:
+
+def _create_set_sku(gtin: str, article: str, type_formation_uip=None):
+    """
+    Создаёт SKU набора по GTIN набора и артикулу из 1С.
+
+    Наборы не приходят в product-list Молвеста как обычные продукты, поэтому
+    внешний запрос УИП для набора — единственный источник его артикула.
+    Создаём SKU только для карточки с признаком набора/комплекта.
+    """
+    article = (article or '').strip()
+    raw_gtin = str(gtin or '').strip()
+    gtin = _normalize_gtin(raw_gtin)
+    if not article or not gtin:
         return None
 
-    skus = prefer_linked_skus(product.skus.all())
-    return skus[0] if skus else None
+    product = (
+        Product.objects
+        .filter(national_product__gtin__in={raw_gtin, gtin} - {''})
+        .select_related('national_product')
+        .first()
+    )
+    if product is None or not product.is_set:
+        return None
+
+    existing = ProductSKU.objects.filter(article=article).first()
+    if existing is not None:
+        return existing
+
+    try:
+        type_value = int(type_formation_uip or TypeFormationUIP.general.value)
+    except (TypeError, ValueError):
+        type_value = TypeFormationUIP.general.value
+    if type_value not in TypeFormationUIP.values:
+        type_value = TypeFormationUIP.general.value
+
+    try:
+        sku = ProductSKU.objects.create(
+            product=product,
+            article=article,
+            type_formation_uip=type_value,
+        )
+    except Exception as e:  # IntegrityError/гонка при параллельном запросе
+        logger.warning(
+            f'Не удалось создать SKU набора {article} (GTIN {gtin}): {e}'
+        )
+        return ProductSKU.objects.filter(article=article).first()
+
+    logger.info(
+        f'Создан SKU набора {article} для продукта «{product.name}» '
+        f'(GTIN {gtin}) по внешнему запросу УИП.'
+    )
+    return sku
 
 
-def find_or_activate_sku_for_task(article: str = None, gtin: str = None):
+def find_or_activate_sku_for_task(
+        article: str = None,
+        gtin: str = None,
+        type_formation_uip=None,
+):
     """
     Находит SKU для внешнего задания (даже неактивный) и активирует его
     вместе с продуктом.
@@ -292,6 +377,10 @@ def find_or_activate_sku_for_task(article: str = None, gtin: str = None):
     помечен неактивным (например, снят по данным Молвеста, но задание на него
     ещё пришло). В этом случае продукт/SKU включаются обратно, чтобы УИП
     можно было сгенерировать и зарезервировать.
+
+    Если артикул ещё не заведён, но GTIN принадлежит набору из НК, SKU
+    создаётся автоматически: у наборов артикул приходит из 1С только вместе
+    с заданием/запросом УИП.
 
     :return: (product_sku, activated) или (None, False).
     """
@@ -303,6 +392,20 @@ def find_or_activate_sku_for_task(article: str = None, gtin: str = None):
             or ProductSKU.objects.filter(article=article)
             .select_related('product').first()
         )
+        if sku is None and gtin:
+            by_gtin = find_sku_by_gtin(gtin) or find_any_sku_by_gtin(gtin)
+            if by_gtin is None:
+                sku = _create_set_sku(
+                    gtin, article, type_formation_uip=type_formation_uip,
+                )
+            elif by_gtin.article == article:
+                sku = by_gtin
+            else:
+                # У набора может быть несколько артикулов на один GTIN:
+                # если 1С прислала новый, заводим отдельный SKU.
+                sku = _create_set_sku(
+                    gtin, article, type_formation_uip=type_formation_uip,
+                ) or by_gtin
     elif gtin:
         sku = find_sku_by_gtin(gtin) or find_any_sku_by_gtin(gtin)
 
@@ -343,7 +446,7 @@ def get_available_products(factory=None) -> list[dict]:
     products = []
     skus = (
         ProductSKU.objects.filter(is_active=True)
-        .select_related('product')
+        .select_related('product', 'product__national_product')
         .prefetch_related(
             Prefetch(
                 'product__packagings',
@@ -366,17 +469,13 @@ def get_available_products(factory=None) -> list[dict]:
     skus = skus.order_by('product__name', 'article')
 
     for sku in skus:
-        packagings = list(sku.product.packagings.all())
-        unit = next(
-            (
-                packing for packing in packagings
-                if packing.level == PackagingLevelChoices.UNIT
-            ),
-            None,
-        )
-        if unit is None:
-            # пропускаем продукты без GTIN потребительской упаковки.
+        product = sku.product
+        gtin = product.consumer_gtin
+        if not gtin:
+            # Пропускаем продукты без GTIN (и наборы без GTIN в НК).
             continue
+
+        packagings = list(product.packagings.all())
 
         factories = []
         for location in sku.product_production_locations.all():
@@ -389,24 +488,27 @@ def get_available_products(factory=None) -> list[dict]:
         products.append({
             'sku_id': str(sku.id),
             'product_id': str(sku.product_id),
-            'name': sku.product.name,
+            'name': product.name,
             'article': sku.article,
-            'gtin': unit.gtin,
-            'group': sku.product.group,
-            'group_label': sku.product.get_group_display(),
+            'gtin': gtin,
+            'is_set': product.is_set,
+            'group': product.group,
+            'group_label': product.get_group_display(),
             'type_formation_uip': sku.type_formation_uip,
             'type_label': sku.get_type_formation_uip_display(),
-            'shelf_life_in_days': sku.product.shelf_life_in_days,
-            'packagings': [
-                {
-                    'level': packing.level,
-                    'level_label': packing.get_level_display(),
-                    'gtin': packing.gtin,
-                    'quantity_inside': packing.quantity_inside,
-                    'is_active': packing.is_active,
-                }
-                for packing in packagings
-            ],
+            'shelf_life_in_days': get_effective_shelf_life_days(product),
+            'packagings': (
+                [] if product.is_set else [
+                    {
+                        'level': packing.level,
+                        'level_label': packing.get_level_display(),
+                        'gtin': packing.gtin,
+                        'quantity_inside': packing.quantity_inside,
+                        'is_active': packing.is_active,
+                    }
+                    for packing in packagings
+                ]
+            ),
             'factories': sorted(factories),
         })
     return products

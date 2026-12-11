@@ -603,6 +603,8 @@ class UIPStatusV2ViewSet(viewsets.ViewSet):
         'Принимает один объект или список объектов. Каждый объект — либо '
         'генерация нового УИП (article/gtin + production_date + mode [+ count]), '
         'либо резервирование своих номеров (product_group + party_numbers). '
+        'Для набора в gtin передаётся GTIN набора, в article — артикул из 1С; '
+        'недостающий SKU набора создаётся автоматически. '
         'При генерации все резервирования проходят через внутренний generate_uip.'
     ),
     request=UIPReserveRequestSerializer,
@@ -761,7 +763,7 @@ def api_search(request):
     summary='Получение названия продукта по GTIN',
     description=(
         'Возвращает название продукта (и артикул активного SKU) по GTIN '
-        'потребительской упаковки. Для внешних сервисов.'
+        'потребительской упаковки или по GTIN набора. Для внешних сервисов.'
     ),
     parameters=[
         OpenApiParameter(
@@ -769,7 +771,7 @@ def api_search(request):
             type=OpenApiTypes.STR,
             location=OpenApiParameter.QUERY,
             required=True,
-            description='14-значный GTIN потребительской упаковки',
+            description='14-значный GTIN потребительской упаковки или набора',
         ),
     ],
     responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT},
@@ -779,7 +781,7 @@ def api_product_by_gtin(request):
     """
     GET /uip/api/v1/product-by-gtin/?gtin=<GTIN>
 
-    Возвращает название продукта по GTIN потребительской упаковки.
+    Возвращает название продукта по GTIN потребительской упаковки или набора.
     Использует find_sku_by_gtin (активный SKU активного продукта).
     """
     gtin = (request.query_params.get('gtin') or '').strip()
