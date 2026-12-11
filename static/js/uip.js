@@ -129,6 +129,12 @@ function buildProductDetailsHtml(product) {
             `${escapeHtml(p.level_label)}: ${escapeHtml(p.gtin)}${inactive}</span>`;
     }).join('');
 
+    const packagingSection = product.is_set ? '' : `
+        <div class="sp-section">
+            <span class="sp-label">Упаковки</span>
+            <div class="sp-chips">${packagings || '<span class="sp-muted">нет</span>'}</div>
+        </div>`;
+
     const factories = (product.factories && product.factories.length)
         ? product.factories.map(f => `<span class="sp-chip">${escapeHtml(f)}</span>`).join('')
         : '<span class="sp-muted">не указаны</span>';
@@ -137,11 +143,13 @@ function buildProductDetailsHtml(product) {
         ? `${product.shelf_life_in_days} дн.`
         : '—';
 
+    const gtinLabel = product.is_set ? 'GTIN набора' : 'GTIN';
+
     return `
         <div class="sp-name">${escapeHtml(product.name)}</div>
         <div class="sp-grid">
             <div class="sp-field">
-                <span class="sp-label">GTIN</span>
+                <span class="sp-label">${gtinLabel}</span>
                 <span class="sp-value mono">${escapeHtml(product.gtin)}</span>
             </div>
             <div class="sp-field">
@@ -161,10 +169,7 @@ function buildProductDetailsHtml(product) {
                 <span class="sp-value">${escapeHtml(type)}</span>
             </div>
         </div>
-        <div class="sp-section">
-            <span class="sp-label">Упаковки</span>
-            <div class="sp-chips">${packagings || '<span class="sp-muted">нет</span>'}</div>
-        </div>
+        ${packagingSection}
         <div class="sp-section">
             <span class="sp-label">Заводы</span>
             <div class="sp-chips">${factories}</div>
@@ -364,8 +369,8 @@ function renderProductList() {
                    ${i === checkedIndex ? 'checked' : ''} onchange="onProductSelect(this)">
             <div class="product-info">
                 <span class="product-name">${highlightMatch(p.name, lastQuery)}</span>
-                <span class="product-meta">GTIN: ${p.gtin} · Арт: ${highlightMatch(p.article, lastQuery)}</span>
-                <span class="product-meta">Тип: ${TYPE_FORMATION_LABELS[p.type_formation_uip] || ('Тип ' + p.type_formation_uip)}</span>
+                <span class="product-meta">${p.is_set ? 'GTIN набора' : 'GTIN'}: ${p.gtin} · Арт: ${highlightMatch(p.article, lastQuery)}</span>
+                <span class="product-meta">Тип: ${TYPE_FORMATION_LABELS[p.type_formation_uip] || ('Тип ' + p.type_formation_uip)}${p.is_set ? ' · Набор' : ''}</span>
             </div>
         </label>
     `).join('');

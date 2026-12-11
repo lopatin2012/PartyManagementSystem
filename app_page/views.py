@@ -404,6 +404,7 @@ class ProductControlView(LoginRequiredMixin, TemplateView):
                 Q(name__icontains=query)
                 | Q(skus__article__icontains=query)
                 | Q(packagings__gtin__icontains=query)
+                | Q(national_product__gtin__icontains=query)
             ).distinct()
         if group:
             queryset = queryset.filter(group=group)
@@ -495,7 +496,41 @@ class ProductControlDetailView(LoginRequiredMixin, View):
                 sku.reserve_days = max(0, int(reserve_days))
             sku.save()
 
+        elif target == 'sku_new':
+            if product.is_set and product.skus.exists():
+                raise ValueError(
+                    'У набора уже есть номенклатура. Используйте существующую.'
+                )
+            article = (request.POST.get('article') or '').strip()
+            if not article:
+                raise ValueError('Укажите артикул из 1С.')
+            if ProductSKU.objects.filter(article=article).exists():
+                raise ValueError(f'Артикул {article} уже используется.')
+            type_formation = (
+                request.POST.get('type_formation_uip')
+                or TypeFormationUIP.general.value
+            )
+            try:
+                type_formation = int(type_formation)
+            except (TypeError, ValueError):
+                type_formation = TypeFormationUIP.general.value
+            if type_formation not in TypeFormationUIP.values:
+                type_formation = TypeFormationUIP.general.value
+            reserve_days = request.POST.get('reserve_days')
+            try:
+                reserve_days = max(0, int(reserve_days))
+            except (TypeError, ValueError):
+                reserve_days = 5
+            ProductSKU.objects.create(
+                product=product,
+                article=article,
+                type_formation_uip=type_formation,
+                reserve_days=reserve_days,
+            )
+
         elif target == 'packaging':
+            if product.is_set:
+                raise ValueError('У набора нет упаковок: GTIN набора берётся из НК.')
             packaging = get_object_or_404(
                 ProductPackaging, pk=target_id, product=product,
             )
@@ -560,7 +595,9 @@ class ProductControlDetailView(LoginRequiredMixin, View):
             'set_items': get_product_set_items(product),
             'shelf_life_days': get_effective_shelf_life_days(product),
             'sku_rows': sku_rows,
-            'packagings': list(product.packagings.all()),
+            'packagings': (
+                [] if product.is_set else list(product.packagings.all())
+            ),
             'type_choices': TypeFormationUIP.choices,
             'level_choices': PackagingLevelChoices.choices,
         }

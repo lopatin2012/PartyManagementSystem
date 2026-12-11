@@ -326,12 +326,90 @@ class ProductSetDisplayTests(TestCase):
         # У набора нет своего срока годности — показываем минимум по составу.
         self.assertContains(response, 'срок годности 30 дн.')
 
+    def test_detail_hides_packaging_and_shows_set_gtin(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(
+            reverse('product_control_detail', args=[self.set_product.id]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'Упаковки (GTIN)')
+        self.assertContains(response, 'GTIN набора')
+        self.assertContains(response, '04601751030566')
+
+    def test_add_set_sku_from_product_card(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(
+            reverse('product_control_detail', args=[self.set_product.id]),
+        )
+        self.assertContains(response, 'Добавить номенклатуру (SKU)')
+
+        response = self.client.post(
+            reverse('product_control_detail', args=[self.set_product.id]),
+            {
+                'target': 'sku_new',
+                'article': 'SET-1',
+                'type_formation_uip': TypeFormationUIP.natura_auto.value,
+                'reserve_days': 5,
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        sku = ProductSKU.objects.get(article='SET-1', product=self.set_product)
+        self.assertEqual(
+            sku.type_formation_uip, TypeFormationUIP.natura_auto.value,
+        )
+
+        response = self.client.get(
+            reverse('product_control_detail', args=[self.set_product.id]),
+        )
+        self.assertContains(response, 'SET-1')
+        self.assertNotContains(response, 'Добавить номенклатуру (SKU)')
+
+    def test_cannot_add_second_set_sku(self):
+        self.client.force_login(self.user)
+        ProductSKU.objects.create(product=self.set_product, article='SET-1')
+
+        response = self.client.post(
+            reverse('product_control_detail', args=[self.set_product.id]),
+            {
+                'target': 'sku_new',
+                'article': 'SET-2',
+                'type_formation_uip': TypeFormationUIP.general.value,
+                'reserve_days': 5,
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(
+            ProductSKU.objects.filter(
+                product=self.set_product, article='SET-2',
+            ).exists()
+        )
+        self.assertEqual(
+            ProductSKU.objects.filter(product=self.set_product).count(), 1,
+        )
+
     def test_list_marks_product_as_set(self):
         self.client.force_login(self.user)
 
         response = self.client.get(reverse('product_control'))
 
         self.assertContains(response, 'Набор')
+        self.assertContains(response, '04601751030566')
+
+    def test_search_by_set_gtin(self):
+        self.client.force_login(self.user)
+
+        response = self.client.get(
+            reverse('product_control'), {'q': '04601751030566'},
+        )
+
+        self.assertContains(response, 'Набор ассорти сыров')
+        self.assertNotContains(response, 'Сыр Балтийский кокос')
+        self.assertNotContains(response, 'Сыр Мадагаскарская ваниль')
 
 
 @STATIC_OVERRIDE

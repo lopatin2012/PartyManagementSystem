@@ -94,9 +94,8 @@ class ProductSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_gtin(self, obj):
-        """GTIN потребительской упаковки (уровень 1)."""
-        packaging = self._get_packaging(obj, PackagingLevelChoices.UNIT)
-        return packaging.gtin if packaging else None
+        """GTIN для УИП: у набора — GTIN набора, иначе потребительская упаковка."""
+        return obj.consumer_gtin
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_gtin_packaging(self, obj):

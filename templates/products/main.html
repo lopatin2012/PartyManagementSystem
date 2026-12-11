@@ -76,7 +76,11 @@
                     </div>
                     <div class="product-card-row">
                         <span class="product-card-label">GTIN:</span>
-                        {% for packaging in product.packagings.all %}{{ packaging.gtin }}{% if not forloop.last %}, {% endif %}{% empty %}—{% endfor %}
+                        {% if product.is_set %}
+                            {{ product.set_gtin|default:"—" }}
+                        {% else %}
+                            {% for packaging in product.packagings.all %}{{ packaging.gtin }}{% if not forloop.last %}, {% endif %}{% empty %}—{% endfor %}
+                        {% endif %}
                     </div>
                 </div>
             </div>

@@ -18,10 +18,16 @@ from app_factory.models import (
     Factory,
     Workshop,
     Line,
+    NationalCatalogProduct,
 )
 
 from app_cz.models import CISCode, CISCodeArchive
-from app_cz.services.party_service import build_local_party_number
+from app_cz.services.party_service import (
+    build_local_party_number,
+    find_or_activate_sku_for_task,
+    find_sku_by_gtin,
+    get_available_products,
+)
 
 from app_helper.access import (
     ROLE_ADMIN,
@@ -429,6 +435,102 @@ class ReserveManualUipTests(TestCase):
         self.assertIn('уже существует', result['message'])
 
 
+class SetUipReserveTests(TestCase):
+    """Набор из НК: GTIN берётся из карточки, SKU из 1С создаётся по запросу."""
+
+    def setUp(self):
+        self.nk = NationalCatalogProduct.objects.create(
+            good_id=700001,
+            gtin='04601751030566',
+            name='Набор ассорти',
+            card_state=CardStateChoices.PUBLISHED,
+            state_condition=StateConditionChoices.READY_ORDER_KM,
+            product_group='milk',
+            raw_data={
+                'is_set': True,
+                'set_gtins': [],
+                'identified_by': [{
+                    'type': 'gtin',
+                    'level': 'trade-unit',
+                    'value': '04601751030566',
+                    'multiplier': 1,
+                }],
+            },
+        )
+        self.product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Набор ассорти',
+            shelf_life_in_days=25,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+            national_product=self.nk,
+        )
+
+    def test_consumer_gtin_is_set_gtin(self):
+        self.assertEqual(self.product.consumer_gtin, '04601751030566')
+        self.assertEqual(self.product.set_gtin, '04601751030566')
+        self.assertTrue(self.product.is_set)
+
+    def test_short_set_gtin_is_normalized(self):
+        self.nk.gtin = '4601751030566'
+        self.nk.save(update_fields=['gtin'])
+        self.assertEqual(self.product.consumer_gtin, '04601751030566')
+
+    def test_find_sku_by_set_gtin(self):
+        sku = ProductSKU.objects.create(
+            product=self.product, article='SET-1',
+        )
+        self.assertEqual(str(find_sku_by_gtin(self.nk.gtin).id), str(sku.id))
+
+    def test_external_request_creates_set_sku(self):
+        sku, activated = find_or_activate_sku_for_task(
+            article='SET-1',
+            gtin=self.nk.gtin,
+            type_formation_uip=TypeFormationUIP.natura_auto.value,
+        )
+        self.assertFalse(activated)
+        self.assertIsNotNone(sku)
+        self.assertEqual(str(sku.product_id), str(self.product.id))
+        self.assertEqual(
+            sku.type_formation_uip, TypeFormationUIP.natura_auto.value,
+        )
+
+    def test_reserve_by_set_gtin_creates_draft_uip(self):
+        result = reserve_uips({
+            'article': 'SET-1',
+            'gtin': self.nk.gtin,
+            'production_date': '2026-12-01',
+            'mode': 'local',
+            'skip_cz': True,
+            'type_formation_uip': TypeFormationUIP.party_end.value,
+            'party': '7',
+        })
+
+        self.assertFalse(result['is_error'], result)
+        sku = ProductSKU.objects.get(article='SET-1')
+        self.assertEqual(str(sku.product_id), str(self.product.id))
+        self.assertEqual(
+            sku.type_formation_uip, TypeFormationUIP.party_end.value,
+        )
+        number = result['results'][0]['number']
+        self.assertTrue(number.startswith('04601751030566'))
+        self.assertTrue(number.endswith('007'))
+        uip = UIP.objects.get(number=number)
+        self.assertEqual(str(uip.product_sku_id), str(sku.id))
+        self.assertEqual(uip.status, PartyStatusChoices.DRAFT)
+
+    def test_available_products_include_set(self):
+        ProductSKU.objects.create(product=self.product, article='SET-1')
+
+        products = get_available_products()
+        item = next(p for p in products if p['article'] == 'SET-1')
+
+        self.assertEqual(item['gtin'], '04601751030566')
+        self.assertTrue(item['is_set'])
+        self.assertEqual(item['packagings'], [])
+        self.assertEqual(item['shelf_life_in_days'], 25)
+
+
 # ==========================================
 # Тесты эндпоинта.
 # ==========================================
@@ -543,6 +645,7 @@ class ReserveUipsSchemaTests(TestCase):
         'party',
         'target_status',
         'skip_cz',
+        'type_formation_uip',
         'product_group',
         'party_numbers',
     ]

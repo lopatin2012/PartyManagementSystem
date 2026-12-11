@@ -232,11 +232,11 @@ class UIPReserveItemSerializer(serializers.Serializer):
     # === Путь генерации нового УИП (через generate_uip). ===
     article = serializers.CharField(
         max_length=100, required=False, allow_blank=True,
-        help_text='Артикул продукта (для генерации)'
+        help_text='Артикул продукта или набора (для генерации)'
     )
     gtin = serializers.CharField(
         max_length=14, required=False, allow_blank=True,
-        help_text='GTIN потребительской упаковки (для генерации)'
+        help_text='GTIN продукта, упаковки или набора (для генерации)'
     )
     production_date = serializers.DateField(
         required=False,
@@ -262,6 +262,13 @@ class UIPReserveItemSerializer(serializers.Serializer):
         required=False, allow_null=True, default=None,
         help_text='Создать черновик (только для local); '
                   'не указано — из настройки UIP_DRAFT_MODE'
+    )
+    type_formation_uip = serializers.IntegerField(
+        required=False, allow_null=True, default=None,
+        help_text=(
+            'Тип формирования УИП для нового SKU набора. Для существующего '
+            'SKU тип берётся из СУП.'
+        ),
     )
 
     # === Путь резервирования своих номеров. ===

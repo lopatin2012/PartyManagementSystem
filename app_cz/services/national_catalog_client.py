@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 import requests
 
 from app_helper import external_http
+from app_factory.gtin import normalize_gtin
 from app_factory.models import NationalCatalogProduct
 from app_cz.models import SUZAccount
 from app_cz.services.rate_limit import wait_nk_endpoint
@@ -193,19 +194,7 @@ def _extract_gtin(item: Dict) -> str:
             break
         if not trade_unit_value:
             trade_unit_value = value
-    return _normalize_gtin(trade_unit_value)
-
-
-def _normalize_gtin(value: str) -> str:
-    """Приводит GTIN к 14-значному формату GTIN-14.
-
-    GTIN-13 (EAN-13) и более короткие коды дополняются ведущими нулями
-    до 14 знаков (как требует Честный ЗНАК).
-    """
-    value = str(value or '').strip()
-    if value.isdigit() and len(value) < 14:
-        return value.zfill(14)
-    return value
+    return normalize_gtin(trade_unit_value)
 
 
 def _extract_image_url(item: Dict) -> str:

@@ -255,6 +255,22 @@
     border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
 
+.products-page .add-sku-block {
+    padding-top: 1rem;
+    margin-top: 1rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.products-page .add-sku-block summary {
+    cursor: pointer;
+    color: var(--accent-green);
+    font-size: 0.9rem;
+}
+
+.products-page .add-sku-block[open] summary {
+    margin-bottom: 1rem;
+}
+
 /* --- Формы редактирования --- */
 .products-page .edit-form {
     display: flex;

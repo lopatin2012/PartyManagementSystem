@@ -96,10 +96,32 @@ class ProductPackagingInline(admin.TabularInline):
 class ProductAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'group', 'item_condition', 'card_status', is_active_display)
     list_filter = ('group', 'item_condition', 'card_status', 'is_active')
-    search_fields = ('name',)
+    search_fields = ('name', 'national_product__gtin')
     ordering = ('-id',)
     list_per_page = 25
     inlines = [ProductPackagingInline]
+
+    def get_inlines(self, request, obj=None):
+        """У набора нет упаковок — GTIN набора хранится в карточке НК."""
+        if obj is not None and obj.is_set:
+            return []
+        return super().get_inlines(request, obj)
+
+    def get_fields(self, request, obj=None):
+        fields = list(super().get_fields(request, obj))
+        if obj is not None and obj.is_set:
+            fields = ['set_gtin_display'] + fields
+        return fields
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj))
+        if obj is not None and obj.is_set and 'set_gtin_display' not in readonly:
+            readonly.append('set_gtin_display')
+        return readonly
+
+    @admin.display(description='GTIN набора')
+    def set_gtin_display(self, obj):
+        return obj.set_gtin or '—'
 
     def save_formset(self, request, form, formset, change):
         """Сохраняет упаковки.
@@ -118,6 +140,27 @@ class ProductPackagingAdmin(admin.ModelAdmin):
     search_fields = ('gtin', 'product__name')
     ordering = ('-id', 'product', 'level')
     list_per_page = 25
+
+    def get_queryset(self, request):
+        """Скрывает техническую запись GTIN набора — это не упаковка."""
+        queryset = super().get_queryset(request).select_related(
+            'product__national_product'
+        )
+        return (
+            queryset
+            .exclude(product__national_product__raw_data__is_set=True)
+            .exclude(product__national_product__raw_data__is_kit=True)
+        )
+
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and obj.product.is_set:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and obj.product.is_set:
+            return False
+        return super().has_delete_permission(request, obj)
 
 
 @admin.register(ProductSKU)

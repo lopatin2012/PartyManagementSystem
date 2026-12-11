@@ -673,7 +673,9 @@ def api_generate_uip(request):
     # Поиск продукта по артикулу или GTIN. Внешнее задание может запросить
     # неактивный продукт — тогда активируем его и резервируем УИП.
     product_sku, _activated = find_or_activate_sku_for_task(
-        article=data.get('article'), gtin=data.get('gtin'),
+        article=data.get('article'),
+        gtin=data.get('gtin'),
+        type_formation_uip=data.get('type_formation_uip'),
     )
 
     if not product_sku:

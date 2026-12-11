@@ -23,6 +23,7 @@ from app_factory.models import (
     CardStateChoices,
     Factory,
     Line,
+    NationalCatalogProduct,
     PackagingLevelChoices,
     Product,
     ProductGroupChoices,
@@ -1930,6 +1931,56 @@ class GenerateUipTypeSyncTests(TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertIn('5 цифр', response.json()['message'])
+
+
+class GenerateUipSetTests(TestCase):
+    """Внешний generate-uip поддерживает набор: GTIN из НК, SKU из 1С."""
+
+    def setUp(self):
+        self.nk = NationalCatalogProduct.objects.create(
+            good_id=700101,
+            gtin='04601751030566',
+            name='Набор ассорти',
+            card_state=CardStateChoices.PUBLISHED,
+            state_condition=StateConditionChoices.READY_ORDER_KM,
+            product_group='milk',
+            raw_data={'is_set': True, 'set_gtins': []},
+        )
+        self.product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Набор ассорти',
+            shelf_life_in_days=25,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+            national_product=self.nk,
+        )
+        self.url = '/cz/api/v1/generate-uip/'
+
+    def test_generate_creates_set_sku_and_uip(self):
+        response = self.client.post(
+            self.url,
+            {
+                'article': 'SET-1',
+                'gtin': self.nk.gtin,
+                'production_date': '2026-12-01',
+                'mode': 'local',
+                'skip_cz': True,
+                'type_formation_uip': TypeFormationUIP.party_end.value,
+                'party': '7',
+            },
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.content.decode())
+        sku = ProductSKU.objects.get(article='SET-1')
+        self.assertEqual(str(sku.product_id), str(self.product.id))
+        self.assertEqual(
+            sku.type_formation_uip, TypeFormationUIP.party_end.value,
+        )
+        number = response.json()['number']
+        self.assertTrue(number.startswith('04601751030566'))
+        self.assertTrue(number.endswith('007'))
+        self.assertTrue(UIP.objects.filter(number=number, product_sku=sku).exists())
 
 
 class GenerateUipInactiveProductTests(TestCase):

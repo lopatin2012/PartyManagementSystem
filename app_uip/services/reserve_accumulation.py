@@ -88,7 +88,7 @@ def _short_shelf_life_skus():
             product__shelf_life_in_days__lte=_short_shelf_life_days(),
             type_formation_uip=RESERVE_TYPE_FORMATION,
         )
-        .select_related('product')
+        .select_related('product', 'product__national_product')
         .order_by('article')
     )
 
@@ -104,6 +104,10 @@ def _plan_reserve(skus) -> list[dict]:
 
     candidates = []
     for sku in skus:
+        # Наборы не производим ежедневно: УИП для них формируется по
+        # конкретному заданию (как в «Молвест.Маркировка»), а не накоплением.
+        if sku.product.is_set:
+            continue
         gtin = sku.product.consumer_gtin
         if not gtin:
             continue

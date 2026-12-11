@@ -27,14 +27,17 @@ def _parse_date(value):
 
 def _resolve_product_sku(item: dict):
     """
-    Находит SKU по артикулу или GTIN (потребительская упаковка).
+    Находит SKU по артикулу или GTIN (потребительская упаковка/набор).
 
     Неактивный продукт/SKU активируется: внешнее задание может потребовать
     продукт, снятый по данным Молвеста, — тогда он возвращается в работу.
+    Для набора, у которого ещё нет SKU, он создаётся по артикулу из 1С.
     Возвращает (product_sku, error_message).
     """
     sku, _activated = find_or_activate_sku_for_task(
-        article=item.get('article'), gtin=item.get('gtin'),
+        article=item.get('article'),
+        gtin=item.get('gtin'),
+        type_formation_uip=item.get('type_formation_uip'),
     )
     if sku:
         return sku, None
