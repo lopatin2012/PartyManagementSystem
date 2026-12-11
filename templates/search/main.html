@@ -231,8 +231,24 @@
 
             {% else %}
                 <div class="no-results">
-                    <p>По вашему запросу ничего не найдено.</p>
-                    <p>Попробуйте проверить правильность введённых данных.</p>
+                    {% if search_type == 'uip' %}
+                        <p>УИП не найден в системе.</p>
+                        <p class="cz-check-hint">
+                            Можно проверить, выпущена ли партия в ГИС МТ.
+                        </p>
+                        <button type="button"
+                                class="btn-search-again btn-check-cz-number"
+                                data-number="{{ query }}"
+                                data-url="{% url 'api-check-uip-number' %}"
+                                data-csrf="{{ csrf_token }}"
+                                onclick="checkUipNumberInCz(this)">
+                            Проверить в ЧЗ
+                        </button>
+                        <div class="cz-check-result" aria-live="polite"></div>
+                    {% else %}
+                        <p>По вашему запросу ничего не найдено.</p>
+                        <p>Попробуйте проверить правильность введённых данных.</p>
+                    {% endif %}
                 </div>
             {% endif %}
 
@@ -252,4 +268,5 @@
             </div>
         {% endif %}
     </div>
+    <script src="{% static 'js/search.js' %}"></script>
 {% endblock %}

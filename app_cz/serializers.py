@@ -663,7 +663,20 @@ class ReportUIPSerializer(serializers.Serializer):
 
 
 class CheckUipCzSerializer(serializers.Serializer):
-    """Запрос проверки УИП в ЧЗ: попытка резервирования номера."""
+    """Запрос проверки УИП в ЧЗ по id."""
     uip_id = serializers.UUIDField(
         help_text='UUID УИП (в рассинхроне), который нужно проверить в ЧЗ'
     )
+
+
+class CheckUipNumberCzSerializer(serializers.Serializer):
+    """Проверка регистрации УИП по номеру (поиск, без локальной записи)."""
+    number = serializers.CharField(min_length=21, max_length=32)
+
+    def validate_number(self, value):
+        from app_cz.services.party_service import validate_party_number
+
+        value = (value or '').strip()
+        if not validate_party_number(value):
+            raise serializers.ValidationError('Некорректный номер УИП.')
+        return value

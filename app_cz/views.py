@@ -70,8 +70,9 @@ from app_cz.serializers import (
     ReserveDraftUIPSerializer,
     # Отправка отчёта о нанесении по УИП.
     ReportUIPSerializer,
-    # Проверка УИП в ЧЗ (попытка резервирования).
+    # Проверка УИП в ЧЗ по id и по номеру.
     CheckUipCzSerializer,
+    CheckUipNumberCzSerializer,
 )
 from app_factory.models import Product, ProductSKU, NationalCatalogProduct, CardStateChoices, StateConditionChoices
 
@@ -945,7 +946,7 @@ def api_report_uip(request):
 
 @extend_schema(
     tags=['Честный Знак'],
-    summary="Проверка УИП в ЧЗ (попытка резервирования)",
+    summary="Проверка регистрации УИП в ЧЗ",
     request=CheckUipCzSerializer,
     responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
 )
@@ -953,24 +954,20 @@ def api_report_uip(request):
 @permission_classes([IsAppAdmin])
 def api_check_uip_cz(request):
     """
-    Проверка УИП в рассинхроне: резерв в ЧЗ + определение фактического статуса.
+    Проверка УИП в рассинхроне методом ЧЗ `/party-numbers/check`.
 
-    - Резерв удался → номер был свободен (резерв снят) → RESERVED_LOCAL,
-      снимаем is_desync. `result: "reserved"`.
-    - Отказ ЧЗ: проверяем коды УИП в ЧЗ (`/cises/info`): код APPLIED/INTRODUCED →
-      регистрация подтверждена, `reserved_*` → REGISTERED, снимаем is_desync.
-      `result: "registered"`.
-    - Код регистрацию не подтвердил: смотрим список резерва ЧЗ. Номер в списке →
-      он зарезервирован, снимаем is_desync (`result: "reserved"`).
-    - Номера нет в списке, но с даты резервирования прошло меньше 30 дней →
-      номер не мог «сгореть», значит его использовали → REGISTERED
-      (`result: "registered"`).
-    - Номера нет и резерв старше 30 дней (или дата неизвестна) → УИП остаётся
-      в рассинхроне (`result: "desync"`).
-    - Список резерва ЧЗ недоступен → УИП остаётся в рассинхроне (`result: "desync"`).
+    Метод ищет партию только среди выпущенных (по которым поданы сведения о
+    кодах с номером партии), поэтому резерв больше не требуется:
 
-    Во всех исходах (кроме ошибок запроса) отвечаем 200 — чтобы для фронта
-    «уже зарегистрирован» не выглядело как ошибка. Доступно только админам.
+    - партия найдена → УИП зарегистрирован, `is_desync` снимается
+      (`result: "registered"`);
+    - не найдена → проверяем список резерва ЧЗ: номер в списке → он
+      зарезервирован, снимаем `is_desync` (`result: "reserved"`);
+    - номера нет ни среди выпущенных, ни в резерве → УИП остаётся в
+      рассинхроне (`result: "desync"`).
+
+    Если ЧЗ недоступен или метод вернул ошибку — 200 с `is_error: true`,
+    УИП не меняется. Доступно только админам.
     """
     serializer = CheckUipCzSerializer(data=request.data)
     if not serializer.is_valid():
@@ -1005,13 +1002,6 @@ def api_check_uip_cz(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    product_group = uip.product_sku.product.group
-    if not product_group:
-        return Response(
-            {'is_error': True, 'message': 'У продукта не указана товарная группа.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
     from app_cz.services.desync_resolution import check_uip_in_cz
 
     result = check_uip_in_cz(
@@ -1020,11 +1010,70 @@ def api_check_uip_cz(request):
         changed_by=(
             request.user if request.user.is_authenticated else None
         ),
-        # Ручная проверка не смотрит на дату производства: админ сам решает,
-        # что делать с устаревшим УИП.
-        ignore_production_date=True,
     )
     return Response(result, status=status.HTTP_200_OK)
+
+
+@extend_schema(
+    tags=['Честный Знак'],
+    summary="Проверка регистрации УИП по номеру в ЧЗ",
+    request=CheckUipNumberCzSerializer,
+    responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
+)
+@api_view(['POST'])
+def api_check_uip_number(request):
+    """
+    Проверяет номер УИП в ГИС МТ, даже если его нет в локальной базе.
+
+    Используется на главной странице и странице поиска, когда УИП не найден
+    в системе. Метод ЧЗ `/party-numbers/check` ищет партию только среди
+    выпущенных. Доступно без административных прав.
+    """
+    serializer = CheckUipNumberCzSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {
+                'is_error': True,
+                'message': 'Некорректные данные запроса',
+                'errors': serializer.errors,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    number = serializer.validated_data['number']
+    from app_cz.services.party_service import check_registered_party_numbers
+
+    result = check_registered_party_numbers([number])
+    if result.get('is_error'):
+        return Response(
+            {
+                'is_error': True,
+                'number': number,
+                'found': None,
+                'status': 'unknown',
+                'message': (
+                    result.get('message_error')
+                    or 'Не удалось проверить УИП в ЧЗ.'
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    found = (result.get('registered') or {}).get(number) is True
+    return Response(
+        {
+            'is_error': False,
+            'number': number,
+            'found': found,
+            'status': 'registered' if found else 'not_found',
+            'message': (
+                'УИП найден в ГИС МТ: партия выпущена (зарегистрирована).'
+                if found
+                else 'УИП не найден среди выпущенных партий ГИС МТ.'
+            ),
+        },
+        status=status.HTTP_200_OK,
+    )
 
 
 # ==========================================

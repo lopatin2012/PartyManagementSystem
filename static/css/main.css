@@ -224,6 +224,59 @@ main > h1 {
     background-color: #d4e84b;
 }
 
+.main-check-cz {
+    width: 100%;
+    max-width: 1200px;
+    margin: 0.9rem auto 0;
+    text-align: center;
+}
+
+.main-check-hint {
+    margin: 0 0 0.55rem;
+    color: rgba(255, 255, 255, 0.55);
+    font-size: 0.88rem;
+}
+
+.btn-check-cz-main {
+    padding: 0.6rem 1.2rem;
+    background: transparent;
+    color: var(--accent-green);
+    border: 1px solid var(--accent-green);
+    border-radius: 8px;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.btn-check-cz-main:hover {
+    background: var(--accent-green);
+    color: var(--bg-dark);
+}
+
+.btn-check-cz-main:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+.main-check-cz .cz-check-result {
+    margin-top: 0.75rem;
+    min-height: 1.2rem;
+    font-size: 0.92rem;
+}
+
+.main-check-cz .cz-check-result.success {
+    color: var(--accent-green);
+}
+
+.main-check-cz .cz-check-result.warning {
+    color: var(--accent-yellow, #FABB1C);
+}
+
+.main-check-cz .cz-check-result.error {
+    color: #ff8a8a;
+}
+
 /* --- FOOTER --- */
 footer {
     display: flex;

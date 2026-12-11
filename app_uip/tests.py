@@ -1841,6 +1841,66 @@ class SearchResultsCardTests(TestCase):
 
 
 @STATIC_OVERRIDE
+class SearchNotFoundUipCheckTests(TestCase):
+    """Если УИП не найден в системе, админ может проверить его в ЧЗ."""
+
+    NUMBER = '04601751026019260101500320000000'
+
+    def setUp(self):
+        for patcher in (
+            patch(
+                'config.context_processors.check_factories',
+                return_value={'is_ok': True, 'factories': []},
+            ),
+            patch(
+                'app_helper.service_helper.diagnose_service',
+                return_value={'is_available': True, 'checks': {'summary': {'ok': True}}},
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _login_admin(self):
+        user = User.objects.create_superuser(
+            username='search-admin', password='pass', email='a@a.a',
+        )
+        self.client.force_login(user)
+
+    def test_admin_sees_check_button_for_missing_uip(self):
+        self._login_admin()
+
+        response = self.client.get(reverse('search'), {'q': self.NUMBER})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'УИП не найден в системе')
+        self.assertContains(response, 'Проверить в ЧЗ')
+        self.assertContains(response, f'data-number="{self.NUMBER}"')
+        self.assertContains(response, reverse('api-check-uip-number'))
+
+    def test_anonymous_sees_check_button(self):
+        response = self.client.get(reverse('search'), {'q': self.NUMBER})
+
+        self.assertContains(response, 'УИП не найден в системе')
+        self.assertContains(response, 'Проверить в ЧЗ')
+        self.assertContains(response, f'data-number="{self.NUMBER}"')
+
+    def test_found_uip_has_no_check_button(self):
+        sku = create_product()
+        UIP.objects.create(
+            product_sku=sku,
+            number=self.NUMBER,
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        self._login_admin()
+
+        response = self.client.get(reverse('search'), {'q': self.NUMBER})
+
+        self.assertContains(response, self.NUMBER)
+        self.assertNotContains(response, 'УИП не найден в системе')
+        self.assertNotContains(response, 'Проверить в ЧЗ')
+
+
+@STATIC_OVERRIDE
 class SearchArchiveFallbackTests(TestCase):
     """Если кода нет в рабочей таблице, поиск идёт в архивную."""
 

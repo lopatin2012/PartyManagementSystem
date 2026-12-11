@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% load static %}
 
 {% block content %}
     <!-- ОСНОВНОЙ КОНТЕНТ -->
@@ -6,7 +7,23 @@
     <p class="subtitle">Вставьте код маркировки или номер УИП для поиска</p>
 
     <form class="search-container" action="{% url 'search' %}" method="GET">
-        <input type="text" name="q" class="search-input" placeholder="Вставьте код DataMatrix или номер УИП..." required autocomplete="off" autofocus>
+        <input type="text" id="mainSearchInput" name="q" class="search-input" placeholder="Вставьте код DataMatrix или номер УИП..." required autocomplete="off" autofocus>
         <button type="submit" class="btn-search">Найти</button>
     </form>
+
+    <div class="main-check-cz">
+        <p class="main-check-hint">
+            Если номер УИП не найден в системе, проверьте его в ГИС МТ.
+        </p>
+        <button type="button"
+                class="btn-check-cz-main"
+                data-url="{% url 'api-check-uip-number' %}"
+                data-csrf="{{ csrf_token }}"
+                onclick="checkUipNumberFromMain(this)">
+            Проверить в ЧЗ
+        </button>
+        <div id="mainCzCheckResult" class="cz-check-result" aria-live="polite"></div>
+    </div>
+
+    <script src="{% static 'js/search.js' %}"></script>
 {% endblock %}
