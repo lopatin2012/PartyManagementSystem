@@ -189,6 +189,7 @@
             {% endif %}
         {% endfor %}
 
+        {% if not is_set or not sku_rows %}
         <details class="add-sku-block" {% if not sku_rows %}open{% endif %}>
             <summary>Добавить номенклатуру (SKU)</summary>
             <form method="post" class="edit-form">
@@ -214,6 +215,7 @@
                 <button type="submit" class="btn-secondary">Добавить</button>
             </form>
         </details>
+        {% endif %}
     </section>
 
     {% if not is_set %}

@@ -341,6 +341,11 @@ class ProductSetDisplayTests(TestCase):
     def test_add_set_sku_from_product_card(self):
         self.client.force_login(self.user)
 
+        response = self.client.get(
+            reverse('product_control_detail', args=[self.set_product.id]),
+        )
+        self.assertContains(response, 'Добавить номенклатуру (SKU)')
+
         response = self.client.post(
             reverse('product_control_detail', args=[self.set_product.id]),
             {
@@ -361,6 +366,31 @@ class ProductSetDisplayTests(TestCase):
             reverse('product_control_detail', args=[self.set_product.id]),
         )
         self.assertContains(response, 'SET-1')
+        self.assertNotContains(response, 'Добавить номенклатуру (SKU)')
+
+    def test_cannot_add_second_set_sku(self):
+        self.client.force_login(self.user)
+        ProductSKU.objects.create(product=self.set_product, article='SET-1')
+
+        response = self.client.post(
+            reverse('product_control_detail', args=[self.set_product.id]),
+            {
+                'target': 'sku_new',
+                'article': 'SET-2',
+                'type_formation_uip': TypeFormationUIP.general.value,
+                'reserve_days': 5,
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(
+            ProductSKU.objects.filter(
+                product=self.set_product, article='SET-2',
+            ).exists()
+        )
+        self.assertEqual(
+            ProductSKU.objects.filter(product=self.set_product).count(), 1,
+        )
 
     def test_list_marks_product_as_set(self):
         self.client.force_login(self.user)

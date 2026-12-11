@@ -497,6 +497,10 @@ class ProductControlDetailView(LoginRequiredMixin, View):
             sku.save()
 
         elif target == 'sku_new':
+            if product.is_set and product.skus.exists():
+                raise ValueError(
+                    'У набора уже есть номенклатура. Используйте существующую.'
+                )
             article = (request.POST.get('article') or '').strip()
             if not article:
                 raise ValueError('Укажите артикул из 1С.')
