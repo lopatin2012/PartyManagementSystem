@@ -134,10 +134,10 @@ def cleanup_expired_reserved_uips_task() -> dict:
                 PartyStatusChoices.RESERVED_LOCAL,
             ],
         ).filter(
-            Q(reservation_date__lt=threshold.date())
+            Q(reservation_date__lte=threshold.date())
             | Q(
                 reservation_date__isnull=True,
-                created_at__date__lt=threshold.date(),
+                created_at__date__lte=threshold.date(),
             )
         ).values_list('id', 'status', 'is_desync')
     )

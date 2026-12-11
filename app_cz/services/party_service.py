@@ -2017,14 +2017,9 @@ def restore_burned_uips(
 
 def _reservation_burned(uip: UIP) -> bool:
     """Истёк ли срок резерва УИП (30 дней с даты резервирования)."""
-    if not uip.reservation_date:
-        return False
-    from app_cz.services.reserve_monitor import BURN_DAYS
+    from app_cz.services.reserve_monitor import is_uip_burned
 
-    return (
-        uip.reservation_date + timedelta(days=BURN_DAYS)
-        <= timezone.now().date()
-    )
+    return is_uip_burned(uip)
 
 
 def _reserve_existing_uip(

@@ -106,6 +106,19 @@ def _uip_effective_reservation_date(uip: UIP):
     return uip.reservation_date or uip.created_at.date()
 
 
+def is_uip_burned(uip: UIP) -> bool:
+    """
+    Истёк ли 30-дневный срок резерва УИП.
+
+    Для УИП без `reservation_date` считаем от даты создания — как в
+    `cleanup_expired_reserved_uips`.
+    """
+    return (
+        _uip_effective_reservation_date(uip) + timedelta(days=BURN_DAYS)
+        <= timezone.now().date()
+    )
+
+
 def _external_service_url_for_uip(uip: UIP) -> str:
     """
     Адрес сервера маркировки завода для УИП.

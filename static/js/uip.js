@@ -1099,6 +1099,13 @@ async function checkUipInCz(btn) {
             return;
         }
 
+        if (result.result === 'deleted') {
+            // Партия не найдена, 30 дней резерва истекли — УИП удалён.
+            cell.innerHTML = '<span class="row-status success">✓ Удалён (резерв сгорел)</span>';
+            setTimeout(() => window.location.reload(), 1200);
+            return;
+        }
+
         // result === 'desync': регистрация не подтверждена, УИП в рассинхроне.
         const span = document.createElement('span');
         span.className = 'row-status warning';

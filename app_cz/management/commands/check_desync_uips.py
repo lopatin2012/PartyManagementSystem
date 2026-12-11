@@ -51,7 +51,7 @@ class Command(BaseCommand):
             )
             return
 
-        counts = {'reserved': 0, 'registered': 0, 'desync': 0}
+        counts = {'reserved': 0, 'registered': 0, 'deleted': 0, 'desync': 0}
         errors = []
         checked = 0
 
@@ -71,6 +71,7 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f'Проверено: {checked}; в резерве: '
             f'{counts["reserved"]}; зарегистрировано: {counts["registered"]}; '
+            f'удалено сгоревших: {counts["deleted"]}; '
             f'осталось в рассинхроне: {counts["desync"]}; ошибок: '
             f'{len(errors)}'
         ))

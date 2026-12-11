@@ -212,6 +212,37 @@ def _clear_desync(uip: UIP) -> bool:
     return True
 
 
+def _delete_burned_uip(
+        uip: UIP, source: str, note: str, changed_by=None,
+) -> bool:
+    """
+    Помечает УИП удалённым, если 30-дневный резерв истёк.
+
+    Вызывается только после проверки, что партии нет ни среди выпущенных,
+    ни в списке резерва ЧЗ: значит, номер не использован и сгорел.
+    Удаляем только `reserved_*`; `registered`/`closed`/`archived`/`draft`
+    не трогаем.
+    """
+    if uip.status not in RESERVED_STATUSES:
+        return False
+
+    from app_cz.services.reserve_monitor import is_uip_burned
+
+    if not is_uip_burned(uip):
+        return False
+
+    uip.change_status(
+        PartyStatusChoices.DELETED,
+        source=source,
+        note=note,
+        changed_by=changed_by,
+    )
+    if uip.is_desync:
+        uip.is_desync = False
+        uip.save(update_fields=['is_desync', 'updated_at'])
+    return True
+
+
 def _register_by_code(
         uip: UIP, source: str, note: str, changed_by=None,
 ) -> tuple:
@@ -398,6 +429,26 @@ def check_uip_in_cz(
             'desync_cleared': desync_cleared,
         }
 
+    if _delete_burned_uip(
+        uip,
+        source=source,
+        note=(
+            'Проверка в ЧЗ: партия не найдена среди выпущенных и в резерве, '
+            '30 дней резерва истекли — УИП удалён'
+        ),
+        changed_by=changed_by,
+    ):
+        return {
+            'is_error': False,
+            'result': 'deleted',
+            'message': (
+                f'УИП {uip.number} не найден в ГИС МТ, резерв истёк — '
+                f'УИП помечен удалённым.'
+            ),
+            'number': uip.number,
+            'new_status': uip.status,
+        }
+
     return {
         'is_error': False,
         'result': 'desync',
@@ -428,6 +479,7 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
         'checked': 0,
         'reserved': 0,
         'registered': 0,
+        'deleted': 0,
         'desync': 0,
         'errors': 0,
         'message': '',
@@ -453,7 +505,8 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
 
     check = check_registered_party_numbers([uip.number for uip in uips])
     registered_numbers = check.get('registered') or {}
-    if check.get('is_error'):
+    check_ok = not check.get('is_error')
+    if not check_ok:
         summary['is_error'] = True
         summary['errors'] += 1
         logger.warning(
@@ -498,12 +551,24 @@ def verify_desync_uips(max_uips: int = VERIFY_BATCH_SIZE) -> dict:
                 summary['desync'] += 1
             continue
 
+        if check_ok and reserved_numbers is not None and _delete_burned_uip(
+            uip,
+            source='service',
+            note=(
+                'Проверка в ЧЗ: партия не найдена среди выпущенных и в '
+                'резерве, 30 дней резерва истекли — УИП удалён'
+            ),
+        ):
+            summary['deleted'] += 1
+            continue
+
         summary['desync'] += 1
 
     summary['message'] = (
         f'Проверка УИП в рассинхроне: проверено {summary["checked"]}, '
         f'зарегистрировано {summary["registered"]}, '
         f'в резерве {summary["reserved"]}, '
+        f'удалено сгоревших {summary["deleted"]}, '
         f'осталось в рассинхроне {summary["desync"]}, '
         f'ошибок {summary["errors"]}'
     )
