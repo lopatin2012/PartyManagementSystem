@@ -88,6 +88,16 @@ class ScheduleRegistrationTests(SimpleTestCase):
         self.assertEqual(entries['sync_parties'], timedelta(minutes=10))
         self.assertTrue(hasattr(sync_parties_task, 'enqueue'))
 
+    def test_external_sync_interval_is_3_hours(self):
+        from datetime import timedelta
+
+        from app_scheduler.management.commands.run_scheduler import SCHEDULE
+
+        entries = {name: interval for name, interval, _ in SCHEDULE}
+        self.assertEqual(
+            entries['sync_external_parties_codes'], timedelta(hours=3),
+        )
+
     def test_resolve_desync_task_in_schedule(self):
         from datetime import timedelta
 

@@ -33,11 +33,29 @@ def _uvicorn_flags() -> list:
     return flags
 
 
+def _worker_process_count() -> int:
+    """Сколько процессов run_tasks_worker запускать (WORKER_PROCESSES)."""
+    try:
+        count = int(os.getenv('WORKER_PROCESSES', '1'))
+    except (TypeError, ValueError):
+        count = 1
+    return max(1, count)
+
+
+_WORKER_COUNT = _worker_process_count()
+_WORKER_NAMES = (
+    ['worker']
+    if _WORKER_COUNT == 1
+    else [f'worker-{index}' for index in range(1, _WORKER_COUNT + 1)]
+)
+
 PROCESSES = [
     ('web', ['uvicorn', 'config.asgi:application', '--host', LOCAL_IP, '--port', '8888',
              '--timeout-graceful-shutdown', '10'] + _uvicorn_flags()),
     ('scheduler', ['python', 'manage.py', 'run_scheduler']),
-    ('worker', ['python', 'manage.py', 'run_tasks_worker']),
+] + [
+    (name, ['python', 'manage.py', 'run_tasks_worker'])
+    for name in _WORKER_NAMES
 ]
 
 _STOP_SIGNAL = None
@@ -117,7 +135,11 @@ def main():
             # Запускаем поток для чтения вывода
             t = threading.Thread(
                 target=stream_output,
-                args=(name, p.stdout, COLORS[name]),
+                args=(
+                    name,
+                    p.stdout,
+                    COLORS.get(name.split('-')[0], COLORS['system']),
+                ),
                 daemon=True,
             )
             t.start()
