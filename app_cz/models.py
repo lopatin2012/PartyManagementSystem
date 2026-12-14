@@ -106,7 +106,7 @@ class CISCode(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f'{self.code[:24]}... ({self.get_cz_status_display()})'
+        return f'{self.code} ({self.get_cz_status_display()})'
 
     # ==========================================
     # Свойства для быстрого доступа.
@@ -279,7 +279,7 @@ class CISCodeArchive(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f'{self.code[:24]}... (архив)'
+        return f'{self.code} (архив)'
 
 
 class SUZAccount(models.Model):

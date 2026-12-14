@@ -4679,6 +4679,34 @@ class CISCodeAdminConfigTests(SimpleTestCase):
         self.assertIs(CISCodeArchiveAdmin.paginator, LargeTablePaginator)
         self.assertFalse(CISCodeArchiveAdmin.show_full_result_count)
 
+    def test_ciscode_str_keeps_full_code(self):
+        from app_cz.models import CISCode
+
+        code = '0104601751030498215t=TOH938VIM'
+        self.assertEqual(
+            str(CISCode(code=code)),
+            f'{code} (Эмитирован)',
+        )
+
+    def test_archive_str_keeps_full_code(self):
+        from app_cz.models import CISCodeArchive
+
+        code = '0104601751030498215t=TOH938VIM'
+        self.assertEqual(str(CISCodeArchive(code=code)), f'{code} (архив)')
+
+    def test_admin_code_columns_do_not_truncate(self):
+        from types import SimpleNamespace
+
+        from app_cz.admin import CISCodeAdmin, CISCodeArchiveAdmin
+
+        code = '0104601751030498215t=TOH938VIM'
+        obj = SimpleNamespace(code=code)
+
+        for admin_class in (CISCodeAdmin, CISCodeArchiveAdmin):
+            rendered = str(admin_class.code_display(None, obj))
+            self.assertIn(code, rendered)
+            self.assertNotIn('...', rendered)
+
 
 class LargeTablePaginatorTests(TestCase):
     """Пагинатор берёт приблизительный count из pg_class, а не COUNT(*)."""

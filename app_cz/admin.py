@@ -112,7 +112,7 @@ class CISCodeAdmin(admin.ModelAdmin):
     )
 
     list_display = (
-        'code_truncated',
+        'code_display',
         uip_number,
         packaging_gtin,
         'level',
@@ -161,11 +161,10 @@ class CISCodeAdmin(admin.ModelAdmin):
     )
 
     @admin.display(description='Код маркировки')
-    def code_truncated(self, obj):
-        code = obj.code
-        if len(code) > 30:
-            return format_html('<span title="{}">{}</span>', code, f'{code[:27]}...')
-        return code
+    def code_display(self, obj):
+        return format_html(
+            '<span style="word-break: break-all;">{}</span>', obj.code,
+        )
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(self.readonly_fields)
@@ -217,7 +216,7 @@ class CISCodeArchiveAdmin(admin.ModelAdmin):
         return CISCodeArchive.objects.using('archive').all()
 
     list_display = (
-        'code_truncated',
+        'code_display',
         'uip_number',
         'gtin',
         'level',
@@ -255,11 +254,10 @@ class CISCodeArchiveAdmin(admin.ModelAdmin):
         return False
 
     @admin.display(description='Код маркировки')
-    def code_truncated(self, obj):
-        code = obj.code
-        if len(code) > 30:
-            return format_html('<span title="{}">{}</span>', code, f'{code[:27]}...')
-        return code
+    def code_display(self, obj):
+        return format_html(
+            '<span style="word-break: break-all;">{}</span>', obj.code,
+        )
 
     @admin.display(description='УИП')
     def uip_number(self, obj):
