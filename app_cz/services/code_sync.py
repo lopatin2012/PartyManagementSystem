@@ -20,12 +20,14 @@
 
 import logging
 from datetime import datetime, time, timedelta
+from time import monotonic
 
 import requests
 
 from app_helper import external_http
+from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime, parse_date
 
@@ -90,6 +92,11 @@ COMPLETED_SYNC_LIMIT = 300
 # предыдущие 3 дня. Более старые активные задания коды не тянут (иначе
 # объём огромный). На завершённые задания ограничение не распространяется.
 CODE_SYNC_WINDOW_DAYS = 3
+
+# Мягкий лимит времени на этап синхронизации кодов за один запуск.
+# Задача не должна занимать весь час: остаток обработается в следующем
+# прогоне (партии сортируются по last_sync_at). 0 — без лимита.
+DEFAULT_EXTERNAL_SYNC_TIME_BUDGET_SECONDS = 45 * 60
 
 # Финальный статус задания — последняя синхронизация данных из него.
 FINAL_SYNC_STATUS = ProductionPartyStatusChoices.COMPLETED
@@ -1049,6 +1056,7 @@ def _get_parties_for_code_sync(since):
             'uip__product_sku__product',
             'line__workshop__factory',
         )
+        .order_by(F('last_sync_at').asc(nulls_first=True), 'id')
     )
 
 
@@ -1078,6 +1086,7 @@ def sync_all_external_tasks(progress_name: str = None) -> dict:
         'skipped_not_found': 0,
         'errors': 0,
         'error_details': [],
+        'time_budget_exceeded': False,
         'message': '',
     }
 
@@ -1096,8 +1105,26 @@ def sync_all_external_tasks(progress_name: str = None) -> dict:
     since = today - timedelta(days=CODE_SYNC_WINDOW_DAYS)
     parties = _get_parties_for_code_sync(since)
     total_parties = parties.count()
+    try:
+        time_budget = int(getattr(
+            settings,
+            'EXTERNAL_SYNC_TIME_BUDGET_SECONDS',
+            DEFAULT_EXTERNAL_SYNC_TIME_BUDGET_SECONDS,
+        ) or 0)
+    except (TypeError, ValueError):
+        time_budget = DEFAULT_EXTERNAL_SYNC_TIME_BUDGET_SECONDS
+    started_at = monotonic()
 
     for index, party in enumerate(parties, start=1):
+        if time_budget > 0 and monotonic() - started_at >= time_budget:
+            summary['time_budget_exceeded'] = True
+            logger.warning(
+                'Синхронизация кодов остановлена по лимиту времени: '
+                'обработано %s из %s партий за %s мин.',
+                summary['parties_synced'], total_parties, time_budget // 60,
+            )
+            break
+
         if progress_name:
             set_task_progress(
                 progress_name,
@@ -1152,6 +1179,13 @@ def sync_all_external_tasks(progress_name: str = None) -> dict:
         )
     if summary['errors']:
         parts.append(f'⚠ ошибок: {summary["errors"]}')
+    if summary['time_budget_exceeded']:
+        parts.insert(
+            0,
+            f'остановлено по лимиту времени: обработано '
+            f'{summary["parties_synced"]} из {total_parties}, '
+            f'остальные — в следующем запуске',
+        )
     summary['message'] = 'Синхронизация завершена. ' + ', '.join(parts)
     summary['is_error'] = summary['errors'] > 0
 
@@ -1482,6 +1516,8 @@ def sync_external_parties_and_codes(
     codes_errors = codes_summary.get('error_details') or []
     if codes_summary.get('errors'):
         parts.append(f'⚠ ошибок кодов: {codes_summary["errors"]}')
+    if codes_summary.get('time_budget_exceeded'):
+        parts.append('синхронизация кодов остановлена по лимиту времени')
 
     summary['message'] = 'Синхронизация партий завершена. ' + ', '.join(parts)
 

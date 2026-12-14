@@ -3,6 +3,7 @@
 """Тесты логики планировщика периодических задач."""
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -86,6 +87,16 @@ class ScheduleRegistrationTests(SimpleTestCase):
         self.assertIn('sync_parties', entries)
         self.assertEqual(entries['sync_parties'], timedelta(minutes=10))
         self.assertTrue(hasattr(sync_parties_task, 'enqueue'))
+
+    def test_external_sync_interval_is_3_hours(self):
+        from datetime import timedelta
+
+        from app_scheduler.management.commands.run_scheduler import SCHEDULE
+
+        entries = {name: interval for name, interval, _ in SCHEDULE}
+        self.assertEqual(
+            entries['sync_external_parties_codes'], timedelta(hours=3),
+        )
 
     def test_resolve_desync_task_in_schedule(self):
         from datetime import timedelta
@@ -297,6 +308,112 @@ class TaskProgressTests(TestCase):
         set_task_progress('demo2', phase='Без счётчика', current=3)
 
         self.assertIsNone(get_task_progress('demo2')['percent'])
+
+
+class ExternalSyncLockTests(TestCase):
+    """Advisory lock не даёт запустить две синхронизации одновременно."""
+
+    def test_busy_lock_skips_sync(self):
+        from app_scheduler.tasks import sync_external_parties_codes_task
+
+        with patch(
+            'app_scheduler.locks.try_acquire_advisory_lock',
+            return_value=False,
+        ), patch(
+            'app_cz.services.code_sync.sync_external_parties_and_codes',
+        ) as sync:
+            result = sync_external_parties_codes_task.func()
+
+        self.assertTrue(result['skipped_lock'])
+        self.assertFalse(result['is_error'])
+        sync.assert_not_called()
+
+    def test_acquired_lock_is_released(self):
+        from app_scheduler.tasks import sync_external_parties_codes_task
+
+        with patch(
+            'app_scheduler.locks.try_acquire_advisory_lock',
+            return_value=True,
+        ), patch(
+            'app_scheduler.locks.release_advisory_lock',
+        ) as release, patch(
+            'app_cz.services.code_sync.sync_external_parties_and_codes',
+            return_value={'is_error': False, 'message': 'ok'},
+        ):
+            result = sync_external_parties_codes_task.func()
+
+        self.assertFalse(result['is_error'])
+        release.assert_called_once()
+
+
+class StaleTaskCleanupTests(TestCase):
+    """Зависшие задачи не трогаются, пока у них свежий heartbeat."""
+
+    def setUp(self):
+        from django_tasks.base import TaskResultStatus
+        from django_tasks_db.models import DBTaskResult
+
+        from app_scheduler.registry import get_scheduled_tasks
+
+        self.now = timezone.now()
+        self.TaskResultStatus = TaskResultStatus
+        self.DBTaskResult = DBTaskResult
+        self.task_map = get_scheduled_tasks()
+        task_func = self.task_map['sync_external_parties_codes']
+        self.task_path = (
+            f'{task_func.func.__module__}.{task_func.func.__name__}'
+        )
+
+        self.result = DBTaskResult.objects.create(
+            status=TaskResultStatus.RUNNING,
+            enqueued_at=self.now - timedelta(hours=1),
+            started_at=self.now - timedelta(minutes=40),
+            args_kwargs={},
+            task_path=self.task_path,
+            queue_name='default',
+            backend_name='default',
+            run_after=self.now - timedelta(hours=1),
+            exception_class_path='',
+            traceback='',
+        )
+
+    def _cleanup(self):
+        import io
+
+        from app_scheduler.management.commands.run_scheduler import Command
+
+        Command(
+            stdout=io.StringIO(), stderr=io.StringIO(),
+        )._cleanup_stale_tasks(
+            self.DBTaskResult,
+            self.TaskResultStatus,
+            task_map=self.task_map,
+        )
+        self.result.refresh_from_db()
+
+    def test_fresh_progress_prevents_stale_marking(self):
+        from app_scheduler.progress import set_task_progress
+
+        set_task_progress('sync_external_parties_codes', current=1, total=10)
+        self._cleanup()
+
+        self.assertEqual(
+            self.result.status, self.TaskResultStatus.RUNNING,
+        )
+
+    def test_old_progress_marks_task_failed(self):
+        from app_scheduler.models import TaskProgress
+        from app_scheduler.progress import set_task_progress
+
+        set_task_progress('sync_external_parties_codes', current=1, total=10)
+        TaskProgress.objects.filter(
+            task_name='sync_external_parties_codes',
+        ).update(updated_at=self.now - timedelta(minutes=20))
+        self._cleanup()
+
+        self.assertEqual(
+            self.result.status, self.TaskResultStatus.FAILED,
+        )
 
 
 class SchedulerRunViewTests(TestCase):

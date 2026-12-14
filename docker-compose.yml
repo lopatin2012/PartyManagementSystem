@@ -15,6 +15,7 @@ services:
       - DB_PASSWORD=party
       - DB_HOST=db
       - SERVICE_VERSION=${SERVICE_VERSION:-}
+      - WORKER_PROCESSES=${WORKER_PROCESSES:-1}
       - POSTGRES_DB=party
       - POSTGRES_USER=party
       - POSTGRES_PASSWORD=party

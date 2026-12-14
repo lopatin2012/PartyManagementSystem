@@ -2998,6 +2998,28 @@ class SyncProgressReportingTests(TestCase):
         phases = [call[1].get('phase') for call in mock_progress.call_args_list]
         self.assertIn('Выгрузка заданий', phases)
 
+    @override_settings(EXTERNAL_SYNC_TIME_BUDGET_SECONDS=10)
+    def test_time_budget_stops_after_current_party(self):
+        ProductionParty.objects.create(
+            production_party='2',
+            external_number_task='task-progress-2',
+            is_external=True,
+            status=ProductionPartyStatusChoices.WORK,
+            external_created_at=timezone.now(),
+        )
+
+        with patch.object(
+            code_sync, 'monotonic', side_effect=[0, 0, 11],
+        ), patch.object(
+            code_sync, 'sync_codes_for_party',
+            return_value={'has_error': False, 'synced_count': 0, 'updated_count': 0},
+        ) as sync_codes:
+            result = code_sync.sync_all_external_tasks()
+
+        self.assertEqual(sync_codes.call_count, 1)
+        self.assertTrue(result['time_budget_exceeded'])
+        self.assertIn('лимиту времени', result['message'])
+
 
 
 class TrueApiSessionTokenTests(TestCase):
