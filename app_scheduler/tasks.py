@@ -497,7 +497,24 @@ def sync_external_parties_codes_task() -> dict:
     (см. FAST_RETRY_TASKS в run_scheduler).
     """
     from app_cz.services.code_sync import sync_external_parties_and_codes
+    from app_scheduler.locks import (
+        SYNC_EXTERNAL_PARTIES_LOCK_KEY,
+        release_advisory_lock,
+        try_acquire_advisory_lock,
+    )
     from app_scheduler.progress import clear_task_progress
+
+    if not try_acquire_advisory_lock(SYNC_EXTERNAL_PARTIES_LOCK_KEY):
+        logger.info(
+            'Синхронизация партий и кодов уже выполняется другим процессом — '
+            'запуск пропущен.'
+        )
+        return {
+            'is_error': False,
+            'skipped': True,
+            'skipped_lock': True,
+            'message': 'Синхронизация уже выполняется другим процессом.',
+        }
 
     progress_name = 'sync_external_parties_codes'
     try:
@@ -507,6 +524,7 @@ def sync_external_parties_codes_task() -> dict:
         )
     finally:
         clear_task_progress(progress_name)
+        release_advisory_lock(SYNC_EXTERNAL_PARTIES_LOCK_KEY)
 
     if result.get('is_error'):
         raise RuntimeError(

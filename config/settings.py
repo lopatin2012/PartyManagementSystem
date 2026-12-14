@@ -385,6 +385,11 @@ EVENT_LOG_RETENTION_DAYS = int(os.getenv('EVENT_LOG_RETENTION_DAYS', '90'))
 UIP_STATUS_LOG_RETENTION_DAYS = int(os.getenv('UIP_STATUS_LOG_RETENTION_DAYS', '365'))
 # Сколько дней хранить завершённые записи django-tasks (DBTaskResult).
 TASK_RESULT_RETENTION_DAYS = int(os.getenv('TASK_RESULT_RETENTION_DAYS', '30'))
+# Мягкий лимит времени на синхронизацию кодов с заводами за один запуск (сек).
+# 0 — без лимита; остаток обрабатывается в следующем запуске.
+EXTERNAL_SYNC_TIME_BUDGET_SECONDS = int(
+    os.getenv('EXTERNAL_SYNC_TIME_BUDGET_SECONDS', '2700')
+)
 
 # Метрики HTTP-запросов (app_helper/metrics.py).
 # Как часто сбрасывать минутный аккумулятор в БД (секунды).

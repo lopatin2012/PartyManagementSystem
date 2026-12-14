@@ -209,6 +209,7 @@ python manage.py test app_uip.tests.ReserveAccumulationTests.test_generate_count
 | `UIP_STATUS_LOG_RETENTION_DAYS` | Сколько дней хранить историю статусов УИП (по умолчанию `365`) |
 | `UIP_V2_RESERVE_CACHE_TTL` | TTL кэша списка резерва ЧЗ для v2-проверок, сек (по умолчанию `30`; `0` — отключить) |
 | `TASK_RESULT_RETENTION_DAYS` | Сколько дней хранить завершённые `DBTaskResult` (по умолчанию `30`) |
+| `EXTERNAL_SYNC_TIME_BUDGET_SECONDS` | Мягкий лимит времени на синхронизацию кодов за один запуск, сек (по умолчанию `2700` = 45 мин; `0` — без лимита) |
 | `UVICORN_ACCESS_LOG` | `0` — отключить access-log uvicorn (по умолчанию `1`); при высокой нагрузке он дублирует метрики |
 | `ONEC_URL` | Адрес 1С для проверки в панели статусов |
 | `SUZ_ACTIVE_ORDERS_LIMIT` | Порог активных заказов СУЗ для email-уведомления (по умолчанию `90`) |

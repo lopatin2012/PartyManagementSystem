@@ -33,6 +33,11 @@ FAST_RETRY_TASKS = {
     'sync_external_parties_codes',
 }
 
+# Задача считается зависшей, если она RUNNING дольше этого времени.
+STALE_TASK_TIMEOUT = 30 * MINUTE
+# Но если прогресс задачи обновлялся недавно — она ещё жива, не трогаем.
+STALE_PROGRESS_TIMEOUT = 10 * MINUTE
+
 # Задачи с фиксированным местным временем запуска (ЧЧ, ММ). Для них интервал из
 # SCHEDULE не используется: задача запускается один раз в сутки, начиная с
 # указанного времени (первая же проверка планировщика после него). Пока задача
@@ -329,7 +334,6 @@ class Command(BaseCommand):
 
         try:
             while True:
-                self._cleanup_stale_tasks(DBTaskResult, TaskResultStatus)
                 self._check_and_enqueue(task_map, DBTaskResult, TaskResultStatus)
                 if run_once:
                     self.stdout.write(self.style.SUCCESS('Режим --once: выход'))
@@ -338,24 +342,64 @@ class Command(BaseCommand):
         except KeyboardInterrupt:
             self.stdout.write(self.style.WARNING('\nПланировщик остановлен'))
 
-    def _cleanup_stale_tasks(self, DBTaskResult, TaskResultStatus):
-        """Очищает задачи, застрявшие в статусе RUNNING дольше 30 минут."""
-        stale_threshold = timezone.now() - timedelta(minutes=30)
+    def _cleanup_stale_tasks(
+            self, DBTaskResult, TaskResultStatus, task_map=None,
+    ):
+        """
+        Очищает задачи, застрявшие в статусе RUNNING дольше 30 минут.
+
+        Если задача пишет heartbeat в `TaskProgress` и обновляла его
+        недавно — она ещё выполняется, не помечаем её зависшей.
+        """
+        now = timezone.now()
+        stale_threshold = now - STALE_TASK_TIMEOUT
         stale_tasks = DBTaskResult.objects.filter(
             status=TaskResultStatus.RUNNING,
             started_at__lt=stale_threshold,
         )
+
+        # Не трогаем задачи со свежим heartbeat прогресса.
+        try:
+            from app_scheduler.models import TaskProgress
+
+            fresh_names = set(
+                TaskProgress.objects
+                .filter(updated_at__gte=now - STALE_PROGRESS_TIMEOUT)
+                .values_list('task_name', flat=True)
+            )
+        except Exception:
+            fresh_names = set()
+
+        if fresh_names:
+            if task_map is None:
+                from app_scheduler.registry import get_scheduled_tasks
+
+                task_map = get_scheduled_tasks()
+            fresh_paths = []
+            for name, task_func in task_map.items():
+                if name not in fresh_names:
+                    continue
+                original_func = task_func.func
+                fresh_paths.append(
+                    f'{original_func.__module__}.{original_func.__name__}'
+                )
+            if fresh_paths:
+                stale_tasks = stale_tasks.exclude(task_path__in=fresh_paths)
+
         count = stale_tasks.count()
         if count > 0:
             stale_tasks.update(
                 status=TaskResultStatus.FAILED,
                 exception_class_path='TimeOutError',
-                traceback='Автоматическая очистка: задача зависла дольше 30 минут',
-                finished_at=timezone.now(),
+                traceback=(
+                    'Автоматическая очистка: задача зависла дольше '
+                    f'{int(STALE_TASK_TIMEOUT.total_seconds() // 60)} минут'
+                ),
+                finished_at=now,
             )
             logger.warning(f'Планировщик: очищено {count} зависших задач')
             self.stdout.write(
-                self.style.WARNING(f'[{timezone.now():%H:%M:%S}] Очищено {count} зависших задач')
+                self.style.WARNING(f'[{now:%H:%M:%S}] Очищено {count} зависших задач')
             )
 
     def _check_and_enqueue(self, task_map, DBTaskResult, TaskResultStatus):
@@ -363,7 +407,9 @@ class Command(BaseCommand):
         now = timezone.now()
 
         # Очистка зависших задач перед проверкой расписания.
-        self._cleanup_stale_tasks(DBTaskResult, TaskResultStatus)
+        self._cleanup_stale_tasks(
+            DBTaskResult, TaskResultStatus, task_map=task_map,
+        )
 
         for name, interval, description in SCHEDULE:
             task_func = task_map.get(name)
