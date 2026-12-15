@@ -12,7 +12,8 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from app_helper import external_http
-from app_cz.models import SUZAccount
+from app_cz.models import SUZAccount, SUZTokenRecord
+from app_cz.services.token_log import record_token_issued
 from app_cz.suz_config import SUZ
 
 from app_helper.sign_helper import attached_signed_data, unpinned_signed_data
@@ -296,6 +297,12 @@ def _refresh_true_api_session_token(force_refresh: bool = False) -> dict:
         )
         account.true_api_token = token
         account.true_api_token_expires_at = expires_at
+        record_token_issued(
+            SUZTokenRecord.TokenType.TRUE_API,
+            token,
+            account=account,
+            expires_at=expires_at,
+        )
 
         logger.info(
             'Единый токен True API получен и сохранён до '
@@ -479,6 +486,12 @@ def _refresh_suz_dynamic_token_once(force: bool = False) -> bool:
                 dynamic_token=dynamic_token,
                 token_expires_at=expires_at,
                 updated_at=timezone.now(),
+            )
+            record_token_issued(
+                SUZTokenRecord.TokenType.SUZ,
+                dynamic_token,
+                account=account,
+                expires_at=expires_at,
             )
 
             logger.info(

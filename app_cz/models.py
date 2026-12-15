@@ -476,3 +476,48 @@ class NKSyncState(models.Model):
 
     def __str__(self):
         return f'НК-синхронизация: {self.started_by or "—"} / running={self.is_running}'
+
+
+class SUZTokenRecord(models.Model):
+    """Запись о полученном токене СУЗ или True API."""
+
+    class TokenType(models.TextChoices):
+        SUZ = 'suz', 'СУЗ (динамический)'
+        TRUE_API = 'true_api', 'True API (единый)'
+
+    token_type = models.CharField(
+        max_length=20,
+        choices=TokenType.choices,
+        verbose_name='Тип токена',
+        db_index=True,
+    )
+    token = models.CharField(
+        max_length=512,
+        verbose_name='Токен',
+    )
+    account = models.ForeignKey(
+        SUZAccount,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        verbose_name='Учётная запись СУЗ',
+        related_name='token_records',
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        db_index=True,
+        verbose_name='Получен',
+    )
+    expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name='Действует до',
+    )
+
+    class Meta:
+        verbose_name = 'Полученный токен'
+        verbose_name_plural = '5. Полученные токены СУЗ и True API'
+        ordering = ('-created_at',)
+
+    def __str__(self):
+        return f'{self.get_token_type_display()}: {self.token}'

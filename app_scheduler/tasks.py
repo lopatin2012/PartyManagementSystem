@@ -475,6 +475,16 @@ def prune_request_metrics_task() -> dict:
     return prune_old_metrics()
 
 
+@task(queue_name='default')
+def cleanup_old_token_records_task() -> dict:
+    """Очистка записей о полученных токенах СУЗ и True API (1 день)."""
+    from app_cz.services.token_log import cleanup_old_token_records
+
+    result = cleanup_old_token_records()
+    logger.info(result['message'])
+    return result
+
+
 # ==========================================
 # Синхронизация с внешним сервисом (Молвест.Маркировка).
 # ==========================================

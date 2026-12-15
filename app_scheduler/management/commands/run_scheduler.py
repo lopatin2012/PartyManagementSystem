@@ -134,6 +134,7 @@ SCHEDULE = [
     ('cleanup_old_logs', 1 * DAY, 'Очистка старых логов статусов (365 дней)'),
     ('cleanup_event_logs', 1 * DAY, 'Очистка событий EventLog (90 дней)'),
     ('cleanup_old_task_results', 1 * DAY, 'Очистка устаревших записей dbtaskresult (30 дней)'),
+    ('cleanup_old_token_records', 1 * DAY, 'Очистка записей о полученных токенах (1 день)'),
     ('prune_request_metrics', 1 * DAY, 'Очистка метрик HTTP-запросов (14 дней)'),
 
     # Синхронизация с внешним сервисом (Молвест.Маркировка).

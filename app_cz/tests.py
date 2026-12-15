@@ -43,7 +43,7 @@ from app_uip.models import (
     UIP,
 )
 from app_cz.models import (
-    CISCode, SUZAccount, ProductionCodeStatusChoices,
+    CISCode, SUZAccount, ProductionCodeStatusChoices, SUZTokenRecord,
 )
 from app_cz.services import code_sync
 from app_cz.services import desync_resolution
@@ -5281,6 +5281,160 @@ class RefreshSuzTokenRetryTests(TestCase):
 
         self.assertFalse(result)
         self.assertNotIn('SECRET-TOKEN-VALUE', '\n'.join(logs.output))
+
+
+class SUZTokenRecordTests(TestCase):
+    """Записи о полученных токенах СУЗ и True API: сохранение, очистка, админка."""
+
+    def setUp(self):
+        self.account = SUZAccount.objects.create(
+            is_active=True,
+            certificate_name='Сертификат',
+            serial_number='0123456789ABCDEF',
+            inn='7701234567',
+            oms_id='oms-1',
+            device_name='Устройство',
+            connection_identifier='conn-1',
+        )
+
+    def _ok_response(self, payload):
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = payload
+        response.text = str(payload)
+        return response
+
+    def test_true_api_token_issue_is_recorded_once(self):
+        from app_cz.services.suz_client import get_true_api_session_token
+
+        token = '123e4567-e89b-12d3-a456-426655440010'
+        with patch(
+            'app_cz.services.suz_client.get_true_api_auth_key',
+            return_value={'uuid': 'u-1', 'data': 'data'},
+        ), patch(
+            'app_cz.services.suz_client.attached_signed_data',
+            return_value=('data', 'SIGNED'),
+        ), patch(
+            'app_cz.services.suz_client.external_http.post',
+            return_value=self._ok_response({'uuidToken': token}),
+        ):
+            first = get_true_api_session_token()
+            second = get_true_api_session_token()
+
+        self.assertEqual(first['token'], token)
+        self.assertEqual(second['token'], token)
+        record = SUZTokenRecord.objects.get()
+        self.assertEqual(
+            record.token_type, SUZTokenRecord.TokenType.TRUE_API,
+        )
+        self.assertEqual(record.token, token)
+        self.assertEqual(record.account_id, self.account.id)
+        self.assertIsNotNone(record.expires_at)
+
+    def test_suz_dynamic_token_issue_is_recorded(self):
+        from app_cz.services import suz_client
+
+        token = '123e4567-e89b-12d3-a456-426655440011'
+        with patch.object(
+            suz_client, 'get_true_api_auth_key',
+            return_value={'uuid': 'u-1', 'data': 'data'},
+        ), patch.object(
+            suz_client, 'attached_signed_data',
+            return_value=('data', 'SIGNED'),
+        ), patch.object(
+            suz_client, 'get_true_api_dynamic_token',
+            return_value=token,
+        ):
+            result = suz_client._refresh_suz_dynamic_token_once(force=True)
+
+        self.assertTrue(result)
+        record = SUZTokenRecord.objects.get()
+        self.assertEqual(record.token_type, SUZTokenRecord.TokenType.SUZ)
+        self.assertEqual(record.token, token)
+        self.assertEqual(record.account_id, self.account.id)
+        self.assertIsNotNone(record.expires_at)
+
+    def test_cleanup_removes_records_older_than_day(self):
+        from app_cz.services.token_log import cleanup_old_token_records
+
+        old = SUZTokenRecord.objects.create(
+            token_type=SUZTokenRecord.TokenType.SUZ,
+            token='OLD',
+            account=self.account,
+        )
+        fresh = SUZTokenRecord.objects.create(
+            token_type=SUZTokenRecord.TokenType.TRUE_API,
+            token='FRESH',
+            account=self.account,
+        )
+        SUZTokenRecord.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(days=2),
+        )
+
+        result = cleanup_old_token_records()
+
+        self.assertEqual(result['deleted'], 1)
+        self.assertFalse(SUZTokenRecord.objects.filter(pk=old.pk).exists())
+        self.assertTrue(SUZTokenRecord.objects.filter(pk=fresh.pk).exists())
+
+    def test_cleanup_task_runs_daily(self):
+        from datetime import timedelta
+
+        from app_scheduler.management.commands.run_scheduler import SCHEDULE
+
+        entries = {name: interval for name, interval, _ in SCHEDULE}
+        self.assertEqual(
+            entries['cleanup_old_token_records'], timedelta(days=1),
+        )
+
+    @override_settings(STORAGES={
+        'default': {
+            'BACKEND': 'django.core.files.storage.FileSystemStorage',
+        },
+        'staticfiles': {
+            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+        },
+    })
+    def test_admin_lists_and_filters_token_records(self):
+        from django.urls import reverse
+
+        suz_record = SUZTokenRecord.objects.create(
+            token_type=SUZTokenRecord.TokenType.SUZ,
+            token='SUZ-TOKEN-VALUE',
+            account=self.account,
+        )
+        true_record = SUZTokenRecord.objects.create(
+            token_type=SUZTokenRecord.TokenType.TRUE_API,
+            token='TRUE-API-TOKEN-VALUE',
+            account=self.account,
+        )
+        admin_user = User.objects.create_superuser(
+            username='token-admin', password='pass', email='a@a.a',
+        )
+        self.client.force_login(admin_user)
+        url = reverse('admin:app_cz_suztokenrecord_changelist')
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, suz_record.token)
+        self.assertContains(response, true_record.token)
+
+        filtered = self.client.get(url, {'token_type': 'true_api'})
+        self.assertEqual(filtered.status_code, 200)
+        self.assertContains(filtered, true_record.token)
+        self.assertNotContains(filtered, suz_record.token)
+
+    def test_admin_config_has_required_filters(self):
+        from django.contrib import admin
+
+        from app_cz.admin import SUZTokenRecordAdmin
+
+        self.assertIn('token_type', SUZTokenRecordAdmin.list_filter)
+        self.assertIn('account', SUZTokenRecordAdmin.list_filter)
+        self.assertIn(
+            ('created_at', admin.DateFieldListFilter),
+            SUZTokenRecordAdmin.list_filter,
+        )
 
 
 class GenerateUipFactoryScopeTests(TestCase):

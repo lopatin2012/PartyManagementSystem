@@ -4,7 +4,8 @@ from django.core.paginator import Paginator
 from django.db import connections
 
 from app_cz.models import (
-    CISCode, CISCodeArchive, CISCodesStatusChoices, ProductionCodeStatusChoices, SUZAccount
+    CISCode, CISCodeArchive, CISCodesStatusChoices, ProductionCodeStatusChoices,
+    SUZAccount, SUZTokenRecord,
 )
 
 
@@ -337,3 +338,32 @@ class SUZAccountAdmin(admin.ModelAdmin):
         return mark_safe(
             '<span style="color: #dc3545; font-weight: 600;">Отсутствует или истёк</span>'
         )
+
+
+@admin.register(SUZTokenRecord)
+class SUZTokenRecordAdmin(admin.ModelAdmin):
+    list_display = (
+        'token_type',
+        'token',
+        'account',
+        'created_at',
+        'expires_at',
+    )
+    list_filter = (
+        'token_type',
+        'account',
+        ('created_at', admin.DateFieldListFilter),
+    )
+    search_fields = ('token', 'account__certificate_name', 'account__inn')
+    list_select_related = ('account',)
+    ordering = ('-created_at',)
+    list_per_page = 100
+    readonly_fields = (
+        'token_type', 'token', 'account', 'created_at', 'expires_at',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
