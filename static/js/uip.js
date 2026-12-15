@@ -256,24 +256,33 @@ function updatePartyVisibility() {
     group.style.display =
         (mode !== 'manual' && product && type !== 1 && type !== 5) ? '' : 'none';
 
-    // НатураПРО (тип 4) требует 7 цифр, «НатураПРО (01)/(02)» — 5 цифр,
-    // остальные типы «с партией» — до 3 цифр.
+    // НатураПРО (тип 4) требует 7 цифр, «НатураПРО (01)/(02)» — от 5 до 8
+    // цифр; для обоих типов допустима буква g в конце (маркер Меркурия).
     const input = document.getElementById('party');
     if (input) {
         const isNatura = type === 4;
         const isNaturaVariant = type === 6 || type === 7;
-        input.maxLength = isNatura ? 7 : (isNaturaVariant ? 5 : 3);
+        input.maxLength = isNatura ? 8 : (isNaturaVariant ? 9 : 3);
         input.placeholder = isNatura
             ? '7 цифр (например, 2640501)'
             : (isNaturaVariant
-                ? '5 цифр (например, 26357)'
+                ? 'от 5 до 8 цифр (например, 25510001g)'
                 : '0-999 (необязательно)');
-        if (input.value.length > input.maxLength) {
-            input.value = input.value.slice(0, input.maxLength);
-        }
+        input.value = normalizePartyInputValue(input.value, type);
         // У «НатураПРО (авто)» партия формируется автоматически.
         if (type === 5) input.value = '';
     }
+}
+
+/** Допустимая партия: цифры + необязательная буква g в конце для НатураПРО. */
+function normalizePartyInputValue(value, type) {
+    const raw = String(value || '');
+    const isNatura = type === 4;
+    const isNaturaVariant = type === 6 || type === 7;
+    const maxDigits = isNatura ? 7 : (isNaturaVariant ? 8 : 3);
+    const digits = raw.replace(/\D/g, '');
+    const hasMarker = (isNatura || isNaturaVariant) && /g/i.test(raw);
+    return digits.slice(0, maxDigits) + (hasMarker ? 'g' : '');
 }
 
 function initGenerateModal() {
@@ -482,10 +491,10 @@ function buildLocalNumber(gtin, dateStr, article, type, party) {
     }
     if (type === 6 || type === 7) {
         // НатураПРО (01)/(02): GTIN(14) + дата(6) + нули до 24 + «-» +
-        // 5 цифр партии + фиксированный суффикс 01/02.
+        // первые 5 цифр партии + фиксированный суффикс 01/02.
         const base = (gtin + datePart).padEnd(24, '0').slice(0, 24);
         const digits = (party || '').match(/\d+/);
-        const partyPart6 = digits ? digits[0] : '';
+        const partyPart6 = digits ? digits[0].slice(0, 5) : '';
         return base + '-' + partyPart6 + (type === 6 ? '01' : '02');
     }
     // Тип 1 «Обычный» (по умолчанию): партия в номере не участвует.
@@ -549,7 +558,8 @@ function buildPreviewHint(gtin, dateStr, article, type, party, number) {
     if (type === 6 || type === 7) {
         const zeros = number.slice(gtin.length + datePart.length, 24);
         const digits = (party || '').match(/\d+/);
-        const partyPart6 = digits ? digits[0] : '';
+        const rawParty = digits ? digits[0] : '';
+        const partyPart6 = rawParty.slice(0, 5);
         const suffix = type === 6 ? '01' : '02';
         const len = number.length;
         return '<span class="part-gtin">' + gtin + '</span>' +
@@ -557,7 +567,7 @@ function buildPreviewHint(gtin, dateStr, article, type, party, number) {
             '<span class="part-zeros">' + zeros + '</span>' +
             '<span class="part-party">-' + escapeHtml(partyPart6 + suffix) + '</span><br>' +
             '<small>GTIN(14) + дата ГГММДД(6) + нули до 24 + «-» + ' +
-            '5 цифр партии + «' + suffix + '». ' +
+            'первые 5 цифр партии + «' + suffix + '». ' +
             'Длина: <b class="' + (len === 32 ? 'len-ok' : 'len-bad') + '">' +
             len + '/32</b></small>';
     }
@@ -731,8 +741,7 @@ function updateGenerateButtonState() {
 function validatePartyInput(input) {
     const product = getSelectedProduct();
     const type = product ? Number(product.type_formation_uip) : 0;
-    const max = type === 4 ? 7 : ((type === 6 || type === 7) ? 5 : 3);
-    input.value = input.value.replace(/\D/g, '').slice(0, max);
+    input.value = normalizePartyInputValue(input.value, type);
 }
 
 async function submitGenerate() {
@@ -779,10 +788,11 @@ async function submitGenerate() {
             // НатураПРО (авто): партия формируется автоматически из даты.
             partyValue = null;
         } else if (type === 6 || type === 7) {
-            // НатураПРО (01)/(02): 5 цифр партии, суффикс добавит сервер.
-            if (!/^\d{5}$/.test(partyRaw)) {
+            // НатураПРО (01)/(02): 5–8 цифр партии + необязательный маркер g,
+            // в УИП идут первые 5 цифр, суффикс 01/02 добавит сервер.
+            if (!/^\d{5,8}g?$/i.test(partyRaw)) {
                 showGenerateStatus(
-                    'Для «НатураПРО (01)/(02)» номер партии должен состоять ровно из 5 цифр',
+                    'Для «НатураПРО (01)/(02)» номер партии должен состоять из 5–8 цифр (допускается буква g в конце)',
                     true,
                 );
                 if (partyInput) partyInput.focus();
@@ -791,9 +801,12 @@ async function submitGenerate() {
             partyValue = partyRaw;
         } else if (type === 4) {
             // НатураПРО: внутренний номер партии вводится вручную и должен
-            // состоять ровно из 7 цифр (иначе номер не равен 32 символам).
-            if (!/^\d{7}$/.test(partyRaw)) {
-                showGenerateStatus('Для «НатураПРО» номер партии должен состоять ровно из 7 цифр', true);
+            // состоять ровно из 7 цифр (допускается буква g в конце).
+            if (!/^\d{7}g?$/i.test(partyRaw)) {
+                showGenerateStatus(
+                    'Для «НатураПРО» номер партии должен состоять ровно из 7 цифр (допускается буква g в конце)',
+                    true,
+                );
                 if (partyInput) partyInput.focus();
                 return;
             }
