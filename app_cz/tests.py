@@ -1998,7 +1998,7 @@ class GenerateUipTypeSyncTests(TestCase):
         response = self._post(int(self.sku.type_formation_uip), party='1234')
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn('5 цифр', response.json()['message'])
+        self.assertIn('5–8 цифр', response.json()['message'])
 
 
 class GenerateUipByTypeEndpointTests(TestCase):
@@ -2078,6 +2078,24 @@ class GenerateUipByTypeEndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertTrue(response.json()['is_error'])
+
+    def test_natura_variant_long_party_with_g_uses_first_five_digits(self):
+        """Молвест передаёт 5–8 цифр + g; в УИП идут первые 5 + суффикс."""
+        for party, suffix in (
+            ('2651106g', '2651102'),
+            ('25510001g', '2551002'),
+            ('26357g', '2635702'),
+        ):
+            with self.subTest(party=party):
+                response = self._post(
+                    TypeFormationUIP.natura_02.value, party=party,
+                )
+                self.assertEqual(
+                    response.status_code, 200, response.content.decode(),
+                )
+                number = response.json()['number']
+                self.assertEqual(len(number), 32)
+                self.assertTrue(number.endswith('-' + suffix), number)
 
     def test_cz_mode_is_rejected(self):
         """Тип применяется только к локальному формату, mode=cz не поддержан."""
@@ -2681,12 +2699,46 @@ class BuildLocalPartyNumberNaturaVariantTests(TestCase):
         self.assertEqual(len(number), 32)
 
     def test_natura_variant_strips_line_marker_suffix(self):
-        number = self._build(TypeFormationUIP.natura_01.value, '26357g')
+        self.assertEqual(
+            self._build(TypeFormationUIP.natura_01.value, '26357g'),
+            '046017510299802607240000-2635701',
+        )
+        self.assertEqual(
+            self._build(TypeFormationUIP.natura_01.value, '25510001g'),
+            '046017510299802607240000-2551001',
+        )
 
-        self.assertEqual(number, '046017510299802607240000-2635701')
+    def test_natura_variant_long_party_truncated_to_first_five_digits(self):
+        for party, expected in (
+            ('12345', '046017510299802607240000-1234501'),
+            ('123456', '046017510299802607240000-1234501'),
+            ('1234567', '046017510299802607240000-1234501'),
+            ('12345678', '046017510299802607240000-1234501'),
+        ):
+            with self.subTest(party=party):
+                number = self._build(
+                    TypeFormationUIP.natura_01.value, party,
+                )
+                self.assertEqual(number, expected)
+                self.assertEqual(len(number), 32)
 
-    def test_natura_variant_requires_exactly_five_digits(self):
-        for party in ('2635', '263579', '2635798', ''):
+    def test_natura_02_party_with_extra_digits_and_g(self):
+        """Регрессия: «2651106g» для (02) даёт …-2651102 (как в задании)."""
+        from app_cz.services.party_service import build_local_party_number
+
+        number = build_local_party_number(
+            '04601751024787',
+            date(2026, 12, 15),
+            article='91310',
+            party='2651106g',
+            type_formation_uip=TypeFormationUIP.natura_02.value,
+        )
+
+        self.assertEqual(number, '046017510247872612150000-2651102')
+        self.assertEqual(len(number), 32)
+
+    def test_natura_variant_requires_five_to_eight_digits(self):
+        for party in ('2635', '123456789', '', 'g26357'):
             with self.subTest(party=party):
                 self.assertEqual(
                     self._build(TypeFormationUIP.natura_01.value, party),

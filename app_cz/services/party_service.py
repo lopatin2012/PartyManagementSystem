@@ -160,8 +160,11 @@ def build_local_party_number(
     if party is None:
         return uip
 
-    # «НатураПРО (01)/(02)»: 5 цифр партии + фиксированный суффикс.
-    # Итоговый номер обязан быть ровно 32 символа, иначе УИП не формируем.
+    # «НатураПРО (01)/(02)»: от 5 до 8 цифр партии + фиксированный суффикс.
+    # Формат УИП прежний: GTIN(14) + дата(6) + «0000-» + 5 цифр партии +
+    # «01»/«02». Если цифр больше 5, в УИП идут только первые 5 (обрезаем
+    # с конца), а буква-маркер g в конце отбрасывается. Полная строка партии
+    # при этом остаётся во внешней системе для печати.
     if type_formation_uip in (
             TypeFormationUIP.natura_01.value,
             TypeFormationUIP.natura_02.value,
@@ -171,8 +174,9 @@ def build_local_party_number(
         base = f'{gtin}{date_str}'.ljust(24, '0')
         match = re.match(r'\d+', party.strip())
         party_part = match.group(0) if match else ''
-        if len(party_part) != 5:
+        if not (5 <= len(party_part) <= 8):
             return ''
+        party_part = party_part[:5]
         suffix = (
             '01'
             if type_formation_uip == TypeFormationUIP.natura_01.value
@@ -2216,7 +2220,8 @@ def _generate_local_uip(
         ):
             message = (
                 'Не удалось сформировать УИП: номер партии должен состоять '
-                'из 5 цифр, итоговый номер — ровно 32 символа.'
+                'из 5–8 цифр (допускается буква g в конце), итоговый номер — '
+                'ровно 32 символа.'
             )
         else:
             message = (
