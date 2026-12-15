@@ -33,7 +33,7 @@ python manage.py test app_uip.tests.ReserveUipsServiceTests.test_generate_count_
 |---|---|
 | `app_factory` | Reference data: factories → workshops → lines, products → packagings (GTIN) → SKUs, production locations; `UserFactory` (user→factory), `selectors.py` |
 | `app_uip` | Core entities: `UIP`, `ProductionParty`, `UIPStatusLog`; services `uip_reserve`, `reserve_accumulation`, `party_sync` |
-| `app_cz` | Chestny Znak: `CISCode`/`CISCodeArchive`, `SUZAccount`, services (`suz_client`, `true_api_client`, `party_service`, `code_client`, `code_sync`, `code_status`, `code_archive`, `desync_resolution`, `order_service`, `nk_sync_state`, `national_catalog_client`, `reserve_monitor`, `rate_limit`) |
+| `app_cz` | Chestny Znak: `CISCode`/`CISCodeArchive`, `SUZAccount`, `SUZTokenRecord` (журнал полученных токенов, только админка), services (`suz_client`, `true_api_client`, `party_service`, `code_client`, `code_sync`, `code_status`, `code_archive`, `desync_resolution`, `order_service`, `nk_sync_state`, `national_catalog_client`, `reserve_monitor`, `rate_limit`) |
 | `app_scheduler` | `SCHEDULE`, task registry/progress, `tasks.py`, `run_scheduler`/`run_tasks_worker` |
 | `app_page` | Page views only: main, search, `/uip/`, product control `/products/`, SUZ orders `/suz/` |
 | `app_helper` | `UUIDModel`, middleware, `access.py`, `search_helper.py`, `sign_helper.py`, `load_tracker.py`, `metrics.py`, `external.py` |
