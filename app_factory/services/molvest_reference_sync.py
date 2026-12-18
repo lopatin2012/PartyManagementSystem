@@ -377,7 +377,7 @@ def _sync_products(url: str, factory: Factory, dry_run: bool, data=_UNSET) -> di
     summary = {
         'fetched': 0, 'created': 0, 'updated': 0,
         'skus_created': 0, 'packagings_created': 0, 'locations_created': 0,
-        'uuids_pushed': 0, 'skipped': 0, 'errors': 0,
+        'uuids_pushed': 0, 'skipped': 0, 'errors': 0, 'warnings': [],
     }
 
     if data is _UNSET:
@@ -395,10 +395,24 @@ def _sync_products(url: str, factory: Factory, dry_run: bool, data=_UNSET) -> di
     for item in data:
         code = (item.get('code') or '').strip()
         name = (item.get('name') or '').strip()
-        gtin = normalize_gtin_strict(item.get('gtin'))
+        raw_gtin = str(item.get('gtin') or '').strip()
+        gtin = normalize_gtin_strict(raw_gtin)
         if not code or not name:
             summary['skipped'] += 1
             continue
+        if not gtin:
+            reason = (
+                'GTIN не указан'
+                if not raw_gtin
+                else f'некорректный GTIN «{raw_gtin}»'
+            )
+            warning = (
+                f'Завод «{factory.name}», продукт «{name}» '
+                f'(артикул {code}): {reason} — упаковка пропущена.'
+            )
+            summary['warnings'].append(warning)
+            summary['skipped'] += 1
+            logger.warning(warning)
         # uuid_str в Molvest хранит uuid объекта СУП (совпадает с id СУП).
         sup_uuid = (item.get('uuid_str') or '').strip() or None
         active = bool(item.get('active', True))
@@ -503,7 +517,9 @@ def _sync_product_details(
             if packaging_created:
                 summary['packagings_created'] += 1
         except Exception as e:
-            logger.warning(f'Упаковка {gtin}: не создана ({e}).')
+            warning = f'Упаковка {gtin}: не создана ({e}).'
+            logger.warning(warning)
+            summary['warnings'].append(warning)
             summary['skipped'] += 1
 
     # === Места производства (привязка к линиям) ===
@@ -548,6 +564,7 @@ def sync_molvest_reference(user=None, factory_ids: list = None, dry_run: bool = 
         'workshops': {},
         'lines': {},
         'products': {},
+        'warnings': [],
         'message': '',
     }
 
@@ -577,6 +594,7 @@ def sync_molvest_reference(user=None, factory_ids: list = None, dry_run: bool = 
         summary['workshops'][str(factory.id)] = ws
         summary['lines'][str(factory.id)] = ln
         summary['products'][str(factory.id)] = pr
+        summary['warnings'].extend(pr.get('warnings') or [])
 
         total_errors = ws['errors'] + ln['errors'] + pr['errors']
         if total_errors:
@@ -587,5 +605,7 @@ def sync_molvest_reference(user=None, factory_ids: list = None, dry_run: bool = 
         f'{mode} справочников завершена. Заводов: {summary["factories"]}. '
         f'Подробности по заводам в сводке.'
     )
+    if summary['warnings']:
+        summary['message'] += f' Предупреждений: {len(summary["warnings"])}.'
     logger.info(summary['message'])
     return summary

@@ -11,7 +11,11 @@ from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
 
-from app_factory.gtin import normalize_gtin, normalize_gtin_strict
+from app_factory.gtin import (
+    is_valid_gtin,
+    normalize_gtin,
+    normalize_gtin_strict,
+)
 from app_factory.models import (
     CardStateChoices,
     Factory,
@@ -73,11 +77,40 @@ class GtinNormalizationTests(SimpleTestCase):
             normalize_gtin_strict('4601751029270'), '04601751029270',
         )
         self.assertEqual(
-            normalize_gtin_strict('12345678'), '00000012345678',
+            normalize_gtin_strict('4601751020611'), '04601751020611',
+        )
+        self.assertEqual(
+            normalize_gtin_strict('12345670'), '00000012345670',
         )
         self.assertIsNone(normalize_gtin_strict('123'))
         self.assertIsNone(normalize_gtin_strict('123456789012345'))
         self.assertIsNone(normalize_gtin_strict('abc'))
+
+    def test_strict_rejects_bad_check_digit(self):
+        self.assertTrue(is_valid_gtin('4601751020611'))
+        self.assertTrue(is_valid_gtin('04601751020611'))
+        self.assertFalse(is_valid_gtin('4601751020612'))
+        self.assertIsNone(normalize_gtin_strict('4601751020612'))
+        self.assertIsNone(normalize_gtin_strict('04601751020612'))
+
+class PackagingValidationTests(TestCase):
+    def test_packaging_validator_rejects_bad_check_digit(self):
+        product = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Творог',
+            shelf_life_in_days=14,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+        )
+        packaging = ProductPackaging(
+            product=product,
+            level=PackagingLevelChoices.UNIT,
+            gtin='04601751020612',
+            quantity_inside=1,
+        )
+        with self.assertRaises(Exception) as ctx:
+            packaging.full_clean()
+        self.assertIn('контрольная сумма', str(ctx.exception))
 
 
 class ProductActivitySyncTests(TestCase):
@@ -145,6 +178,31 @@ class ProductActivitySyncTests(TestCase):
         self.assertEqual(link['gtin'], '04601751026051')
         self.assertEqual(link['factory'], str(self.factory.id))
         self.assertTrue(link['active'])
+
+    def test_sku_links_normalizes_gtin(self):
+        _, sku = create_sku_with_line(self.factory, 'L2', '04601751020611')
+
+        result = self._sync([
+            {'code': 'L2', 'name': 'L2', 'gtin': '4601751020611',
+             'uuid_str': str(sku.product_id), 'active': True},
+        ])
+
+        sku.refresh_from_db()
+        self.assertEqual(sku.sku_links[0]['gtin'], '04601751020611')
+        self.assertEqual(result['warnings'], [])
+
+    def test_sku_links_warns_about_invalid_gtin(self):
+        _, sku = create_sku_with_line(self.factory, 'L3', '04601751026051')
+
+        result = self._sync([
+            {'code': 'L3', 'name': 'L3', 'gtin': '04601751026051',
+             'uuid_str': str(sku.product_id), 'active': True},
+        ])
+
+        sku.refresh_from_db()
+        self.assertEqual(sku.sku_links[0]['gtin'], '04601751026051')
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('некорректный GTIN', result['warnings'][0])
 
     def test_creates_missing_sku_by_article(self):
         product, _ = create_sku_with_line(self.factory, 'N1', '04601751026061')
@@ -837,6 +895,64 @@ class MolvestReferenceSyncRenameTests(TestCase):
             if call.args[1] == molvest_reference_sync.PRODUCT_LIST_PATH
         ]
         self.assertEqual(len(product_calls), 1)
+
+    def _reference_products(self, products):
+        from app_factory.services import molvest_reference_sync
+
+        def fake_get(url, path):
+            return {
+                molvest_reference_sync.WORKSHOP_LIST_PATH: [{
+                    'name': 'Цех старый',
+                    'uuid_str': str(self.workshop.id),
+                }],
+                molvest_reference_sync.LINE_LIST_PATH: [],
+                molvest_reference_sync.PRODUCT_LIST_PATH: products,
+            }[path]
+
+        with patch.object(
+            molvest_reference_sync, '_http_get', side_effect=fake_get,
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            return molvest_reference_sync.sync_molvest_reference(
+                factory_ids=[str(self.factory.id)],
+            )
+
+    def test_sync_reference_normalizes_13_digit_gtin(self):
+        from app_factory.services import molvest_reference_sync
+
+        self._reference_products([{
+            'code': '33116',
+            'name': 'Творог',
+            'gtin': '4601751020611',
+            'lines': [],
+        }])
+
+        packaging = ProductPackaging.objects.get(gtin='04601751020611')
+        self.assertEqual(packaging.level, PackagingLevelChoices.UNIT)
+        self.assertEqual(packaging.product.name, 'Творог')
+
+    def test_sync_reference_skips_packaging_with_invalid_gtin(self):
+        from app_factory.services import molvest_reference_sync
+
+        result = self._reference_products([{
+            'code': '33117',
+            'name': 'Творог с плохим GTIN',
+            'gtin': '04601751026051',
+            'lines': [],
+        }])
+
+        self.assertFalse(
+            ProductPackaging.objects.filter(
+                product__skus__article='33117',
+            ).exists()
+        )
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('некорректный GTIN', result['warnings'][0])
+        self.assertIn('упаковка пропущена', result['warnings'][0])
+        self.assertEqual(
+            result['products'][str(self.factory.id)]['skipped'], 1,
+        )
 
     def test_sync_lines_moves_line_between_workshops(self):
         from app_factory.services import molvest_reference_sync

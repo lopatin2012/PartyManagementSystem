@@ -66,6 +66,9 @@ class Command(BaseCommand):
                 f'uuid возвращено {pr["uuids_pushed"]}'
             )
 
+        for warning in result.get('warnings') or []:
+            self.stdout.write(self.style.WARNING(f'  ! {warning}'))
+
         if result['is_error']:
             self.stderr.write(self.style.ERROR(result['message']))
         else:

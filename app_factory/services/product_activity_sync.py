@@ -20,6 +20,7 @@
 import logging
 from datetime import datetime, timezone as dt_timezone
 
+from app_factory.gtin import normalize_gtin_strict
 from app_factory.models import Factory, Product, ProductSKU
 from app_factory.services.molvest_reference_sync import (
     fetch_factory_products,
@@ -57,10 +58,14 @@ def _build_item_map(data: list) -> dict:
 def _upsert_link(sku: ProductSKU, factory: Factory, item: dict) -> None:
     """Обновляет/добавляет запись Молвест в sku_links SKU (по заводу)."""
     links = list(sku.sku_links or [])
+    raw_gtin = (item.get('gtin') or '').strip() or None
+    # В sku_links храним нормализованный 14-значный GTIN; если значение
+    # невалидно, сохраняем исходное, чтобы не потерять данные Молвеста.
+    normalized_gtin = normalize_gtin_strict(raw_gtin) if raw_gtin else None
     record = {
         'system': 'molvest',
         'molvest_uuid': (item.get('uuid_str') or '').strip() or None,
-        'gtin': (item.get('gtin') or '').strip() or None,
+        'gtin': normalized_gtin or raw_gtin,
         'article': (item.get('code') or '').strip() or sku.article,
         'factory': str(factory.id),
         'factory_name': factory.name,
@@ -201,6 +206,7 @@ def sync_product_activity(factory_ids: list = None) -> dict:
         'products_activated': 0,
         'products_deactivated': 0,
         'details': {},
+        'warnings': [],
         'message': '',
     }
 
@@ -250,6 +256,15 @@ def sync_product_activity(factory_ids: list = None) -> dict:
                 need_active = True
             else:
                 need_active = sku.is_active
+
+            raw_gtin = (item.get('gtin') or '').strip()
+            if raw_gtin and normalize_gtin_strict(raw_gtin) is None:
+                warning = (
+                    f'Завод «{factory.name}», продукт «{item.get("name") or ""}» '
+                    f'(артикул {article}): некорректный GTIN «{raw_gtin}».'
+                )
+                summary['warnings'].append(warning)
+                logger.warning(warning)
 
             _upsert_link(sku, factory, item)
 

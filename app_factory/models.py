@@ -4,6 +4,8 @@ from django.conf import settings
 from django.db import models
 from django.core.validators import RegexValidator
 
+from app_factory.gtin import validate_gtin
+
 from app_helper.models import UUIDModel
 from app_factory.gtin import normalize_gtin
 
@@ -287,7 +289,13 @@ class ProductPackaging(UUIDModel):
         max_length=14,
         blank=False, null=False,
         unique=True,
-        validators=[RegexValidator(regex=r'^\d{14}$', message='GTIN должен состоять ровно из 14 цифр')],
+        validators=[
+            RegexValidator(
+                regex=r'^\d{14}$',
+                message='GTIN должен состоять ровно из 14 цифр',
+            ),
+            validate_gtin,
+        ],
         verbose_name='GTIN',
         help_text='14-значный номер GTIN для данной упаковки'
     )
