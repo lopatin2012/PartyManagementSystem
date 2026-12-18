@@ -183,14 +183,86 @@ def _sync_workshops(url: str, factory: Factory, dry_run: bool) -> dict:
 # Синхронизация линий.
 # ==========================================
 
-def _sync_lines(url: str, factory: Factory, dry_run: bool) -> dict:
+def _collect_product_line_refs(products) -> list:
+    """
+    Собирает ссылки на линии из product-list.
+
+    `line-list/` может отдавать не все линии (например, только линии с
+    терминальным аккаунтом), тогда как `product-list/` содержит полный
+    список линий продукта в поле `lines`.
+    """
+    if not products:
+        return []
+    refs = []
+    seen = set()
+    for product in products:
+        if not isinstance(product, dict):
+            continue
+        for line_ref in product.get('lines') or []:
+            if not isinstance(line_ref, dict):
+                continue
+            name = (line_ref.get('name') or '').strip()
+            if not name:
+                continue
+            workshop_ref = (
+                line_ref.get('workshop')
+                or line_ref.get('workshop_name')
+                or ''
+            )
+            if isinstance(workshop_ref, dict):
+                workshop_name = (workshop_ref.get('name') or '').strip()
+            else:
+                workshop_name = str(workshop_ref or '').strip()
+            uuid_str = (line_ref.get('uuid_str') or '').strip() or None
+            key = (_normalize_name(workshop_name), _normalize_name(name))
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append({
+                'name': name,
+                'workshop_name': workshop_name,
+                'uuid_str': uuid_str,
+            })
+    return refs
+
+
+def _sync_lines(
+        url: str, factory: Factory, dry_run: bool, extra_refs=None,
+) -> dict:
     summary = {'fetched': 0, 'created': 0, 'updated': 0, 'uuids_pushed': 0, 'skipped': 0, 'errors': 0}
 
     data = _http_get(url, LINE_LIST_PATH)
     if data is None:
         summary['errors'] += 1
-        return summary
-    summary['fetched'] = len(data)
+        data = []
+    if not isinstance(data, list):
+        summary['errors'] += 1
+        data = []
+
+    # Объединяем line-list и линии из product-list, убирая дубли по цеху/имени.
+    refs = []
+    seen = set()
+    for item in list(data) + list(extra_refs or []):
+        if not isinstance(item, dict):
+            continue
+        name = (item.get('name') or '').strip()
+        if not name:
+            continue
+        workshop_name = (item.get('workshop_name') or '').strip()
+        if not workshop_name:
+            workshop_ref = item.get('workshop') or ''
+            if isinstance(workshop_ref, dict):
+                workshop_name = (workshop_ref.get('name') or '').strip()
+            else:
+                workshop_name = str(workshop_ref or '').strip()
+        uuid_raw = item.get('uuid_str') or item.get('sup_uuid') or ''
+        sup_uuid = str(uuid_raw).strip() or None
+        key = (_normalize_name(workshop_name), _normalize_name(name))
+        if key in seen:
+            continue
+        seen.add(key)
+        refs.append((name, workshop_name, sup_uuid))
+    summary['fetched'] = len(refs)
 
     workshops = list(Workshop.objects.filter(factory=factory))
     workshops_by_name = {w.name: w for w in workshops}
@@ -198,14 +270,7 @@ def _sync_lines(url: str, factory: Factory, dry_run: bool) -> dict:
     for w in workshops:
         workshops_by_norm.setdefault(_normalize_name(w.name), w)
 
-    for item in data:
-        name = (item.get('name') or '').strip()
-        if not name:
-            continue
-        # uuid_str в Molvest хранит uuid объекта СУП (совпадает с id СУП).
-        sup_uuid = (item.get('uuid_str') or '').strip() or None
-
-        workshop_name = (item.get('workshop_name') or '').strip()
+    for name, workshop_name, sup_uuid in refs:
         workshop = None
         if workshop_name:
             workshop = workshops_by_name.get(workshop_name)
@@ -305,14 +370,18 @@ def push_product_uip_type(url: str, article: str, type_formation_uip: int) -> bo
     })
 
 
-def _sync_products(url: str, factory: Factory, dry_run: bool) -> dict:
+_UNSET = object()
+
+
+def _sync_products(url: str, factory: Factory, dry_run: bool, data=_UNSET) -> dict:
     summary = {
         'fetched': 0, 'created': 0, 'updated': 0,
         'skus_created': 0, 'packagings_created': 0, 'locations_created': 0,
         'uuids_pushed': 0, 'skipped': 0, 'errors': 0,
     }
 
-    data = _http_get(url, PRODUCT_LIST_PATH)
+    if data is _UNSET:
+        data = _http_get(url, PRODUCT_LIST_PATH)
     if data is None:
         summary['errors'] += 1
         return summary
@@ -497,8 +566,12 @@ def sync_molvest_reference(user=None, factory_ids: list = None, dry_run: bool = 
         logger.info(f'Синхронизация справочников завода «{factory.name}» ({url})')
 
         ws = _sync_workshops(url, factory, dry_run)
-        ln = _sync_lines(url, factory, dry_run)
-        pr = _sync_products(url, factory, dry_run)
+        products_data = _http_get(url, PRODUCT_LIST_PATH)
+        ln = _sync_lines(
+            url, factory, dry_run,
+            extra_refs=_collect_product_line_refs(products_data),
+        )
+        pr = _sync_products(url, factory, dry_run, data=products_data)
 
         summary['factories'] += 1
         summary['workshops'][str(factory.id)] = ws
