@@ -75,8 +75,7 @@ Docker Compose (web + scheduler + worker + PostgreSQL).
 - Функции задач — `app_scheduler/tasks.py`.
 - Расписание — `SCHEDULE` в `app_scheduler/management/commands/run_scheduler.py`.
 - `run_scheduler` ставит задачи в очередь по интервалам; `run_tasks_worker` их выполняет.
-- При ошибке задачи, помеченной в `FAST_RETRY_TASKS` (например, синхронизация с внешним
-  сервисом), повтор — через `FAST_RETRY_INTERVAL` (5 минут), а не через полный интервал.
+- Упавшая периодическая задача повторяется в обычное время по расписанию.
 - Зависшие задачи (RUNNING > 30 минут) автоматически помечаются FAILED.
 
 ## Страницы (UI)

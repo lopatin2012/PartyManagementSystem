@@ -26,6 +26,7 @@ import requests
 
 from app_helper import external_http
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
@@ -42,7 +43,14 @@ from app_uip.models import (
     ProductionPartyStatusChoices,
     ProductionPartySyncStatusChoices,
 )
-from app_factory.models import Factory, Line, ProductPackaging, PackagingLevelChoices
+from app_factory.models import (
+    Factory,
+    Line,
+    ProductPackaging,
+    ProductProductionLocation,
+    PackagingLevelChoices,
+    Workshop,
+)
 from app_factory.selectors import find_sku_for_factory
 from app_cz.services.party_service import article_prefix_from_local_number
 
@@ -97,6 +105,11 @@ CODE_SYNC_WINDOW_DAYS = 3
 # Задача не должна занимать весь час: остаток обработается в следующем
 # прогоне (партии сортируются по last_sync_at). 0 — без лимита.
 DEFAULT_EXTERNAL_SYNC_TIME_BUDGET_SECONDS = 45 * 60
+
+# Тайм-аут ожидания ответа сервера завода при загрузке кодов задания (сек).
+# Большие задания (десятки тысяч кодов) на сервере завода могут собираться
+# дольше 30 секунд — старый жёсткий лимит ронял синхронизацию по тайм-ауту.
+DEFAULT_CODES_FETCH_TIMEOUT_SECONDS = 180
 
 # Финальный статус задания — последняя синхронизация данных из него.
 FINAL_SYNC_STATUS = ProductionPartyStatusChoices.COMPLETED
@@ -293,35 +306,263 @@ def _task_article_prefix(data: dict, uip=None) -> str:
     return ''
 
 
-def _find_line(data: dict):
+def _get_codes_fetch_timeout() -> int:
+    """Тайм-аут загрузки кодов с сервера завода из настроек (сек)."""
+    try:
+        value = int(getattr(
+            settings,
+            'EXTERNAL_CODES_FETCH_TIMEOUT',
+            DEFAULT_CODES_FETCH_TIMEOUT_SECONDS,
+        ))
+    except (TypeError, ValueError):
+        value = DEFAULT_CODES_FETCH_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_CODES_FETCH_TIMEOUT_SECONDS
+
+
+def _normalize_name(value) -> str:
+    """Нормализует название для сопоставления (регистр, пробелы, ё)."""
+    if value is None:
+        return ''
+    text = str(value).replace('\xa0', ' ')
+    text = ' '.join(text.split())
+    return text.casefold().replace('ё', 'е')
+
+
+def _extract_ref(ref) -> tuple[str, str]:
+    """Возвращает (название, uuid) из ссылки line/workshop."""
+    if isinstance(ref, dict):
+        name = ref.get('name') or ref.get('title') or ''
+        uuid_value = (
+            ref.get('uuid_str')
+            or ref.get('uuid')
+            or ref.get('sup_uuid')
+            or ''
+        )
+        if not uuid_value:
+            raw_id = ref.get('id')
+            if raw_id not in (None, '') and not isinstance(raw_id, int):
+                uuid_value = raw_id
+        return str(name or '').strip(), str(uuid_value or '').strip()
+    if ref in (None, ''):
+        return '', ''
+    return str(ref).strip(), ''
+
+
+def _lines_from_uip_locations(uip, factory=None, workshop=None) -> list:
+    """Активные линии производства SKU УИПа (с фильтрами по заводу/цеху)."""
+    if not uip or not uip.product_sku_id:
+        return []
+    qs = (
+        ProductProductionLocation.objects
+        .filter(product_sku_id=uip.product_sku_id, is_active=True)
+        .select_related('line__workshop__factory')
+    )
+    if factory is not None:
+        qs = qs.filter(line__workshop__factory=factory)
+    if workshop is not None:
+        qs = qs.filter(line__workshop=workshop)
+    lines = []
+    seen = set()
+    for loc in qs:
+        if loc.line_id not in seen:
+            seen.add(loc.line_id)
+            lines.append(loc.line)
+    return lines
+
+
+def _infer_line_from_uip(uip, factory=None, workshop=None):
+    """Линия из мест производства SKU УИПа, если она однозначна."""
+    lines = _lines_from_uip_locations(uip, factory=factory, workshop=workshop)
+    if len(lines) == 1:
+        return lines[0]
+    return None
+
+
+def _infer_line_for_party(party: ProductionParty):
+    """Восстанавливает линию партии по SKU УИПа или другим его партиям."""
+    uip = getattr(party, 'uip', None)
+    line = _infer_line_from_uip(uip)
+    if line:
+        return line
+    if not uip or not uip.pk:
+        return None
+    lines = {}
+    parties = (
+        ProductionParty.objects
+        .filter(uip_id=uip.pk, line__isnull=False)
+        .select_related('line__workshop__factory')
+    )
+    for other in parties:
+        lines[str(other.line_id)] = other.line
+    if len(lines) == 1:
+        return next(iter(lines.values()))
+    return None
+
+
+def _find_line(data: dict, factory=None, uip=None):
     """
-    Пытается сопоставить линию внешнего сервиса с локальной линией (по имени).
+    Сопоставляет линию внешнего задания с локальной линией.
+
+    Учитывает uuid линии (если передан), нормализованное имя (регистр,
+    лишние пробелы), цех и завод-источник задания. Если линия не найдена
+    по имени, пробует однозначно восстановить её по данным УИПа/цеха.
     """
     line_ref = data.get('line')
-    if not line_ref:
+    workshop_ref = data.get('workshop')
+    line_name, line_uuid = _extract_ref(line_ref)
+    workshop_name, workshop_uuid = _extract_ref(workshop_ref)
+    norm_line = _normalize_name(line_name)
+    norm_workshop = _normalize_name(workshop_name)
+
+    lines_qs = Line.objects.select_related('workshop__factory')
+
+    # 1. Точное совпадение по uuid линии (не зависит от переименований).
+    if line_uuid:
+        try:
+            line = lines_qs.filter(id=line_uuid).first()
+        except (ValidationError, ValueError, TypeError):
+            line = None
+        if line:
+            return line
+
+    # Цех из задания (для сужения поиска линии с одинаковым названием).
+    workshop = None
+    if workshop_uuid:
+        try:
+            workshop = Workshop.objects.filter(id=workshop_uuid).first()
+        except (ValidationError, ValueError, TypeError):
+            workshop = None
+    if workshop is None and norm_workshop:
+        ws_candidates = [
+            ws for ws in Workshop.objects.select_related('factory').all()
+            if _normalize_name(ws.name) == norm_workshop
+            and (factory is None or str(ws.factory_id) == str(factory.id))
+        ]
+        if len(ws_candidates) == 1:
+            workshop = ws_candidates[0]
+
+    candidates = []
+    if norm_line:
+        all_lines = list(lines_qs)
+        matched = [
+            line for line in all_lines
+            if _normalize_name(line.name) == norm_line
+        ]
+        if workshop is not None:
+            scoped = [
+                line for line in matched
+                if str(line.workshop_id) == str(workshop.id)
+            ]
+            if scoped:
+                matched = scoped
+        if factory is not None:
+            matched = [
+                line for line in matched
+                if str(line.workshop.factory_id) == str(factory.id)
+            ]
+        candidates = matched
+
+    # При нескольких подходящих линиях сужаем по местам производства УИПа.
+    if len(candidates) > 1 and uip:
+        location_line_ids = {
+            str(line.id)
+            for line in _lines_from_uip_locations(
+                uip, factory=factory, workshop=workshop,
+            )
+        }
+        location_matches = [
+            line for line in candidates if str(line.id) in location_line_ids
+        ]
+        if len(location_matches) == 1:
+            candidates = location_matches
+
+    if candidates:
+        return candidates[0]
+
+    # 2. Линия не сопоставилась по имени (или не передана) — пробуем
+    #    однозначные fallback: места производства SKU УИПа, цех или
+    #    единственная линия завода.
+    if uip:
+        inferred = _infer_line_from_uip(
+            uip, factory=factory, workshop=workshop,
+        )
+        if inferred and (
+                not norm_line or factory is not None or workshop is not None
+        ):
+            return inferred
+
+    if norm_line:
+        # 3. Линии ещё нет в локальном справочнике (новая линия завода или
+        #    справочник ещё не синхронизирован) — создаём её в цехе завода.
+        if workshop is None and norm_workshop and factory is not None:
+            workshop, _ = Workshop.objects.get_or_create(
+                factory=factory, name=workshop_name,
+            )
+        if workshop is not None:
+            line, created = Line.objects.get_or_create(
+                workshop=workshop, name=line_name,
+            )
+            if created:
+                logger.info(
+                    'Создана линия «%s» в цехе «%s» по данным внешнего задания.',
+                    line_name, workshop.name,
+                )
+            return line
         return None
-    if isinstance(line_ref, dict):
-        line_ref = line_ref.get('name') or line_ref.get('id')
-    if not line_ref:
-        return None
-    return (
-        Line.objects
-        .filter(name=str(line_ref))
-        .select_related('workshop__factory')
-        .first()
-    )
+
+    if workshop is not None:
+        workshop_lines = list(Line.objects.filter(workshop=workshop))
+        if len(workshop_lines) == 1:
+            return workshop_lines[0]
+
+    if factory is not None:
+        factory_lines = list(Line.objects.filter(workshop__factory=factory))
+        if len(factory_lines) == 1:
+            return factory_lines[0]
+
+    return None
 
 
 def get_factory_for_party(party: ProductionParty):
     """
     Завод, на котором выполняется задание (через линию → цех → завод).
 
-    Адрес локального сервера маркировки хранится именно в модели Factory
-    (ip_address + port_address), т.к. у каждого завода свой сервер.
+    Если линия у партии не заполнена, завод определяется однозначно по
+    местам производства SKU её УИПа. Адрес локального сервера маркировки
+    хранится именно в модели Factory (ip_address + port_address).
     """
-    if not party.line or not party.line.workshop:
+    if party.line and party.line.workshop:
+        return party.line.workshop.factory
+
+    uip = getattr(party, 'uip', None)
+    if not uip:
         return None
-    return party.line.workshop.factory
+    factories = {}
+    if uip.product_sku_id:
+        locations = (
+            ProductProductionLocation.objects
+            .filter(product_sku_id=uip.product_sku_id, is_active=True)
+            .select_related('line__workshop__factory')
+        )
+        for loc in locations:
+            factory = loc.line.workshop.factory
+            factories[str(factory.id)] = factory
+    if len(factories) == 1:
+        return next(iter(factories.values()))
+    if not factories:
+        # Нет однозначного места производства SKU — пробуем другие партии
+        # того же УИПа с уже известной линией.
+        parties = (
+            ProductionParty.objects
+            .filter(uip_id=uip.pk, line__isnull=False)
+            .select_related('line__workshop__factory')
+        )
+        for other in parties:
+            factory = other.line.workshop.factory
+            factories[str(factory.id)] = factory
+        if len(factories) == 1:
+            return next(iter(factories.values()))
+    return None
 
 
 def build_external_service_url(party: ProductionParty) -> str:
@@ -357,7 +598,7 @@ def _extract_external_uuid(data: dict) -> str:
     return ''
 
 
-def receive_external_task(data: dict) -> dict:
+def receive_external_task(data: dict, source_factory=None) -> dict:
     """
     Приёмник производственной партии (задания) из внешнего сервиса.
 
@@ -367,6 +608,8 @@ def receive_external_task(data: dict) -> dict:
     должен быть uuid. Статусы заданий преобразуются во внутренние.
 
     :param data: Словарь с данными задания (поля модели Task внешнего сервиса).
+    :param source_factory: Завод, с сервера которого выгружено задание
+                           (помогает однозначно сопоставить линию/цех).
     :return: Словарь с результатом.
     """
     external_id = _extract_external_uuid(data)
@@ -409,15 +652,29 @@ def receive_external_task(data: dict) -> dict:
             party.is_external = True
 
             # Линия.
-            line = _find_line(data)
+            line = _find_line(data, factory=source_factory, uip=uip)
             if line:
                 party.line = line
+            elif data.get('line') or data.get('workshop'):
+                factory_name = (
+                    f', завод «{source_factory.name}»'
+                    if source_factory else ''
+                )
+                logger.warning(
+                    'Задание %s: не удалось определить линию '
+                    '(line=%r, workshop=%r%s).',
+                    external_id, data.get('line'), data.get('workshop'),
+                    factory_name,
+                )
 
             # Артикул. У продукта может быть несколько SKU на один GTIN
             # (например, после смены пластинки): задание завода использует
             # артикул, привязанный к его заводу в `sku_links`. Перепривязываем
             # УИП к нему, иначе на /cz/sync показывается устаревший артикул.
-            factory = line.workshop.factory if line and line.workshop else None
+            factory = (
+                line.workshop.factory if line and line.workshop
+                else source_factory
+            )
             if uip and uip.product_sku_id and factory:
                 sku = find_sku_for_factory(
                     uip.product_sku.product,
@@ -660,16 +917,25 @@ def _upsert_codes(party: ProductionParty, default_packaging: ProductPackaging, c
 
     # 3. Связи parent/children (агрегация) — после создания всех кодов.
     if parent_refs:
+        # Подгружаем детей и родителей одним набором запросов (а не по
+        # запросу на каждый код): в больших заданиях кодов десятки тысяч.
+        ref_codes = list(set(parent_refs.keys()) | set(parent_refs.values()))
+        codes_by_code = {}
+        for start in range(0, len(ref_codes), 5000):
+            chunk = ref_codes[start:start + 5000]
+            for obj in CISCode.objects.filter(code__in=chunk).only(
+                'id', 'code', 'parent_id', 'updated_at',
+            ):
+                codes_by_code[obj.code] = obj
+
         parent_updates = []
         for code_str, parent_code in parent_refs.items():
-            child = existing_map.get(code_str)
-            if child is None:
-                child = CISCode.objects.filter(code=code_str).first()
+            child = codes_by_code.get(code_str)
             if not child or child.parent_id:
                 continue
-            parent = CISCode.objects.filter(code=parent_code).first()
+            parent = codes_by_code.get(parent_code)
             if parent and parent.id != child.id:
-                child.parent = parent
+                child.parent_id = parent.id
                 parent_updates.append(child)
         if parent_updates:
             with transaction.atomic():
@@ -804,13 +1070,32 @@ def sync_codes_task(
     if token:
         headers['Authorization'] = f'Token {token}'
 
+    fetch_timeout = _get_codes_fetch_timeout()
     try:
-        logger.info(f'Запрос кодов из внешнего сервиса: task_id={task_id}')
-        response = external_http.get('factory', api_url, params=params, headers=headers, timeout=30)
+        logger.info(
+            f'Запрос кодов из внешнего сервиса: task_id={task_id} '
+            f'(тайм-аут {fetch_timeout} с)'
+        )
+        response = external_http.get(
+            'factory', api_url, params=params, headers=headers,
+            timeout=fetch_timeout,
+        )
         if response.status_code == 404:
             return _handle_codes_not_found(party, api_url)
         response.raise_for_status()
         payload = response.json()
+    except requests.exceptions.Timeout:
+        message = (
+            f'Не удалось получить коды: сервер завода не ответил за '
+            f'{fetch_timeout} с.'
+        )
+        logger.error(f'{message} ({api_url}, task_id={task_id})')
+        _mark_party_sync(party, False, message)
+        return {
+            'has_error': True,
+            'url': api_url,
+            'message': f'{message} ({api_url})',
+        }
     except requests.exceptions.RequestException as e:
         logger.error(f'Ошибка запроса к внешнему сервису ({api_url}): {e}')
         _mark_party_sync(party, False, f'Не удалось получить коды: {str(e)}')
@@ -963,6 +1248,18 @@ def sync_codes_for_party(party: ProductionParty, url: str = None, token: str = N
     Адрес внешнего сервиса берётся из завода партии (Factory.ip_address/port_address),
     если не передан явно через url. Каждый завод имеет собственный сервер маркировки.
     """
+    # Если линия у партии не заполнена (например, задание пришло без
+    # распознанной линии), пробуем восстановить её по месту производства SKU.
+    if not party.line:
+        inferred = _infer_line_for_party(party)
+        if inferred:
+            party.line = inferred
+            party.save(update_fields=['line', 'updated_at'])
+            logger.info(
+                f'Партия {party.external_number_task}: линия восстановлена '
+                f'по месту производства SKU — «{inferred.name}».'
+            )
+
     factory = get_factory_for_party(party)
 
     if not url:
@@ -1465,7 +1762,9 @@ def sync_external_parties_and_codes(
 
         factory_errors = 0
         for task_data in tasks:
-            result = receive_external_task(task_data)
+            result = receive_external_task(
+                task_data, source_factory=factory,
+            )
             if result.get('skipped_no_uuid'):
                 # Задание без uuid — некорректная запись внешнего сервиса,
                 # ошибкой синхронизации не считается.

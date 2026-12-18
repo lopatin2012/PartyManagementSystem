@@ -1,6 +1,6 @@
 # app_page/views.py
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
@@ -173,6 +173,12 @@ class UIPListView(UipPageAccessMixin, TemplateView):
         factory_filter = get.get('factory', '').strip()
         # Показать только УИП в рассинхроне (is_desync=True).
         desync_only = get.get('desync') == '1'
+        # Период отображения: по умолчанию — последний месяц (30 дней),
+        # period=all — без ограничения по дате создания.
+        period = get.get('period', 'month')
+        if period not in ('month', 'all'):
+            period = 'month'
+        month_start = timezone.now() - timedelta(days=30)
 
         # === Базовый queryset ===
         # has_task — есть ли у УИП привязанное задание (для кнопки отчёта).
@@ -222,6 +228,8 @@ class UIPListView(UipPageAccessMixin, TemplateView):
             )
         if desync_only:
             queryset = queryset.filter(is_desync=True)
+        if period != 'all':
+            queryset = queryset.filter(created_at__gte=month_start)
         if number_filter:
             queryset = queryset.filter(number__icontains=number_filter)
         if article_filter:
@@ -300,6 +308,19 @@ class UIPListView(UipPageAccessMixin, TemplateView):
         params.pop('page', None)
         query_string = params.urlencode()
 
+        # Ссылка переключения периода (за месяц / за всё время) с сохранением
+        # остальных фильтров.
+        period_params = get.copy()
+        period_params.pop('page', None)
+        if period == 'all':
+            period_params.pop('period', None)
+            period_url = '?' + period_params.urlencode() if period_params else '?'
+            period_label = 'за всё время'
+        else:
+            period_params['period'] = 'all'
+            period_url = '?' + period_params.urlencode()
+            period_label = 'за последний месяц'
+
         # Границы отображаемых записей.
         start_item = (page_obj.number - 1) * paginator.per_page + 1
         end_item = start_item + len(page_obj) - 1
@@ -310,6 +331,7 @@ class UIPListView(UipPageAccessMixin, TemplateView):
         # Есть ли активные фильтры (для кнопки сброса и подсветки заголовков).
         has_active_filters = bool(
             desync_only
+            or period == 'all'
             or (status_filter and status_filter != 'all')
             or number_filter or article_filter
             or prod_from or prod_to or res_from or res_to
@@ -342,6 +364,9 @@ class UIPListView(UipPageAccessMixin, TemplateView):
             'current_factory': str(selected_factory.id) if selected_factory else '',
             'factories': factories,
             'desync_only': desync_only,
+            'current_period': period,
+            'period_label': period_label,
+            'period_url': period_url,
             'has_active_filters': has_active_filters,
 
             # Список статусов для выпадающего списка.

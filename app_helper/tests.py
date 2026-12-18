@@ -861,21 +861,31 @@ class QueueAndSystemMetricsTests(TestCase):
 
         with override_settings(
             QUEUE_MAX_READY=20, QUEUE_MAX_READY_AGE_SECONDS=600,
-            QUEUE_MAX_FAILED_PER_HOUR=5,
+            QUEUE_MAX_FAILED_PER_HOUR=10,
         ):
             check = metrics.queue_check()
 
         self.assertTrue(check['ok'])
 
-    def test_queue_check_flags_failures(self):
-        for _ in range(6):
+    def test_queue_check_allows_ten_failures_per_hour(self):
+        for _ in range(10):
             self._task(self.TaskResultStatus.FAILED, duration_ms=100)
 
-        with override_settings(QUEUE_MAX_FAILED_PER_HOUR=5):
+        with override_settings(QUEUE_MAX_FAILED_PER_HOUR=10):
+            check = metrics.queue_check()
+
+        self.assertTrue(check['ok'])
+
+    def test_queue_check_flags_failures(self):
+        for _ in range(11):
+            self._task(self.TaskResultStatus.FAILED, duration_ms=100)
+
+        with override_settings(QUEUE_MAX_FAILED_PER_HOUR=10):
             check = metrics.queue_check()
 
         self.assertFalse(check['ok'])
         self.assertIn('Ошибок', check['message'])
+        self.assertIn('порог 10', check['message'])
 
     def test_db_connections_check(self):
         result = service_helper.check_db_connections()

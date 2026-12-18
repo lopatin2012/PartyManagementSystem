@@ -392,6 +392,11 @@ TOKEN_RECORD_RETENTION_DAYS = int(os.getenv('TOKEN_RECORD_RETENTION_DAYS', '1'))
 EXTERNAL_SYNC_TIME_BUDGET_SECONDS = int(
     os.getenv('EXTERNAL_SYNC_TIME_BUDGET_SECONDS', '2700')
 )
+# Тайм-аут ожидания ответа сервера завода при загрузке кодов задания (сек).
+# Большим заданиям (десятки тысяч кодов) нужно больше 30 секунд на сборку.
+EXTERNAL_CODES_FETCH_TIMEOUT = int(
+    os.getenv('EXTERNAL_CODES_FETCH_TIMEOUT', '180')
+)
 
 # Метрики HTTP-запросов (app_helper/metrics.py).
 # Как часто сбрасывать минутный аккумулятор в БД (секунды).
@@ -414,7 +419,7 @@ EXTERNAL_MIN_CALLS = int(os.getenv('EXTERNAL_MIN_CALLS', '5'))
 QUEUE_MAX_READY = int(os.getenv('QUEUE_MAX_READY', '20'))
 QUEUE_MAX_READY_AGE_SECONDS = int(os.getenv('QUEUE_MAX_READY_AGE_SECONDS', '600'))
 # Ошибок фоновых задач за час, после которого health-чек «Очередь» срабатывает.
-QUEUE_MAX_FAILED_PER_HOUR = int(os.getenv('QUEUE_MAX_FAILED_PER_HOUR', '5'))
+QUEUE_MAX_FAILED_PER_HOUR = int(os.getenv('QUEUE_MAX_FAILED_PER_HOUR', '10'))
 # Доля занятых соединений Postgres, после которой health-чек «БД» срабатывает.
 DB_CONNECTIONS_THRESHOLD = float(os.getenv('DB_CONNECTIONS_THRESHOLD', '0.8'))
 

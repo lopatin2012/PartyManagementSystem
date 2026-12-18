@@ -654,3 +654,128 @@ class ProductSkuAdminTypeChoicesTests(SimpleTestCase):
         self.assertEqual(
             choices[TypeFormationUIP.natura_02.value], 'НатураПРО (02)',
         )
+
+
+class MolvestReferenceSyncRenameTests(TestCase):
+    """Синхронизация справочников обновляет переименованные цеха и линии."""
+
+    def setUp(self):
+        self.factory = Factory.objects.create(
+            name='Калач', ip_address='127.0.0.1', port_address='8000',
+        )
+        self.workshop = Workshop.objects.create(
+            factory=self.factory, name='Цех старый',
+        )
+        self.line = Line.objects.create(
+            workshop=self.workshop, name='Линия старая',
+        )
+
+    def test_sync_workshops_renames_by_sup_uuid(self):
+        from app_factory.services import molvest_reference_sync
+
+        with patch.object(
+            molvest_reference_sync, '_http_get',
+            return_value=[{
+                'name': 'Цех новый',
+                'uuid_str': str(self.workshop.id),
+            }],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            summary = molvest_reference_sync._sync_workshops(
+                'http://127.0.0.1:8000', self.factory, False,
+            )
+
+        self.workshop.refresh_from_db()
+        self.assertEqual(self.workshop.name, 'Цех новый')
+        self.assertEqual(summary['updated'], 1)
+
+    def test_sync_workshops_dry_run_does_not_rename(self):
+        from app_factory.services import molvest_reference_sync
+
+        with patch.object(
+            molvest_reference_sync, '_http_get',
+            return_value=[{
+                'name': 'Цех новый',
+                'uuid_str': str(self.workshop.id),
+            }],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            molvest_reference_sync._sync_workshops(
+                'http://127.0.0.1:8000', self.factory, True,
+            )
+
+        self.workshop.refresh_from_db()
+        self.assertEqual(self.workshop.name, 'Цех старый')
+
+    def test_sync_lines_renames_by_sup_uuid(self):
+        from app_factory.services import molvest_reference_sync
+
+        with patch.object(
+            molvest_reference_sync, '_http_get',
+            return_value=[{
+                'name': 'Линия новая',
+                'workshop_name': 'Цех старый',
+                'uuid_str': str(self.line.id),
+            }],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            summary = molvest_reference_sync._sync_lines(
+                'http://127.0.0.1:8000', self.factory, False,
+            )
+
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.name, 'Линия новая')
+        self.assertEqual(summary['updated'], 1)
+
+    def test_sync_lines_uses_renamed_workshop(self):
+        from app_factory.services import molvest_reference_sync
+
+        self.workshop.name = 'Цех новый'
+        self.workshop.save(update_fields=['name'])
+        with patch.object(
+            molvest_reference_sync, '_http_get',
+            return_value=[{
+                'name': 'Линия новая',
+                'workshop_name': 'Цех новый',
+                'uuid_str': str(self.line.id),
+            }],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            summary = molvest_reference_sync._sync_lines(
+                'http://127.0.0.1:8000', self.factory, False,
+            )
+
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.name, 'Линия новая')
+        self.assertEqual(summary['updated'], 1)
+
+    def test_sync_lines_moves_line_between_workshops(self):
+        from app_factory.services import molvest_reference_sync
+
+        new_workshop = Workshop.objects.create(
+            factory=self.factory, name='Цех 2',
+        )
+        with patch.object(
+            molvest_reference_sync, '_http_get',
+            return_value=[{
+                'name': 'Линия новая',
+                'workshop_name': 'Цех 2',
+                'uuid_str': str(self.line.id),
+            }],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            summary = molvest_reference_sync._sync_lines(
+                'http://127.0.0.1:8000', self.factory, False,
+            )
+
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.name, 'Линия новая')
+        self.assertEqual(
+            str(self.line.workshop_id), str(new_workshop.id),
+        )
+        self.assertEqual(summary['updated'], 1)

@@ -1047,6 +1047,40 @@
     background: rgba(220, 53, 69, 0.15);
 }
 
+.period-label {
+    color: rgba(255, 255, 255, 0.55);
+    font-size: 0.85rem;
+}
+
+/* Кнопка переключения периода отображения УИП (за месяц / за всё время) */
+.btn-period {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.5rem 1.2rem;
+    background: transparent;
+    color: #7fc8ff;
+    border: 1px solid rgba(127, 200, 255, 0.5);
+    border-radius: 8px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    line-height: 1;
+    text-decoration: none;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.btn-period:hover {
+    background: rgba(127, 200, 255, 0.15);
+    transform: translateY(-1px);
+}
+
+.btn-period.active {
+    background: #7fc8ff;
+    border-color: #7fc8ff;
+    color: var(--bg-dark);
+}
+
 /* Кнопка-фильтр «В рассинхроне» — в одном ряду с остальными кнопками тулбара */
 .btn-desync {
     display: inline-flex;
