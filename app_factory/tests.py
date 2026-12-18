@@ -753,6 +753,91 @@ class MolvestReferenceSyncRenameTests(TestCase):
         self.assertEqual(self.line.name, 'Линия новая')
         self.assertEqual(summary['updated'], 1)
 
+    def test_sync_lines_creates_missing_line_from_product_refs(self):
+        from app_factory.services import molvest_reference_sync
+
+        products = [{
+            'code': '33083',
+            'name': 'Масса творожная',
+            'lines': [{
+                'id': 6,
+                'uuid_str': None,
+                'name': 'ULMA 300',
+                'workshop': 'Цех старый',
+            }],
+        }]
+        extra_refs = molvest_reference_sync._collect_product_line_refs(
+            products,
+        )
+        with patch.object(
+            molvest_reference_sync, '_http_get', return_value=[],
+        ), patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ) as push_uuid:
+            summary = molvest_reference_sync._sync_lines(
+                'http://127.0.0.1:8000', self.factory, False,
+                extra_refs=extra_refs,
+            )
+
+        line = Line.objects.get(workshop=self.workshop, name='ULMA 300')
+        self.assertEqual(summary['created'], 1)
+        self.assertEqual(summary['uuids_pushed'], 1)
+        push_uuid.assert_called_once_with(
+            'http://127.0.0.1:8000',
+            molvest_reference_sync.LINE_SET_UUID_PATH,
+            {
+                'name': 'ULMA 300',
+                'uuid_str': None,
+                'sup_uuid': str(line.id),
+            },
+        )
+
+    def test_sync_reference_uses_product_list_lines_when_line_list_incomplete(self):
+        from app_factory.services import molvest_reference_sync
+
+        product_list = [{
+            'code': '33083',
+            'name': 'Масса творожная',
+            'gtin': '04601751003676',
+            'lines': [{
+                'id': 6,
+                'uuid_str': None,
+                'name': 'ULMA 300',
+                'workshop': 'Цех старый',
+            }],
+        }]
+
+        def fake_get(url, path):
+            return {
+                molvest_reference_sync.WORKSHOP_LIST_PATH: [{
+                    'name': 'Цех старый',
+                    'uuid_str': str(self.workshop.id),
+                }],
+                molvest_reference_sync.LINE_LIST_PATH: [],
+                molvest_reference_sync.PRODUCT_LIST_PATH: product_list,
+            }[path]
+
+        with patch.object(
+            molvest_reference_sync, '_http_get', side_effect=fake_get,
+        ) as http_get, patch.object(
+            molvest_reference_sync, '_push_uuid', return_value=True,
+        ):
+            result = molvest_reference_sync.sync_molvest_reference(
+                factory_ids=[str(self.factory.id)],
+            )
+
+        self.assertFalse(result['is_error'])
+        self.assertTrue(
+            Line.objects.filter(
+                workshop=self.workshop, name='ULMA 300',
+            ).exists()
+        )
+        product_calls = [
+            call for call in http_get.call_args_list
+            if call.args[1] == molvest_reference_sync.PRODUCT_LIST_PATH
+        ]
+        self.assertEqual(len(product_calls), 1)
+
     def test_sync_lines_moves_line_between_workshops(self):
         from app_factory.services import molvest_reference_sync
 
