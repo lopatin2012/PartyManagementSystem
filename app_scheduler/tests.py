@@ -12,21 +12,12 @@ from django.utils import timezone
 from django_tasks.base import TaskResultStatus
 
 from app_scheduler.management.commands.run_scheduler import (
-    FAST_RETRY_INTERVAL,
     FIXED_DAILY_TIMES,
     HOUR,
     SCHEDULE,
-    effective_interval,
     is_fixed_daily_due,
     next_fixed_daily_run,
 )
-
-
-class _FakeResult:
-    """Минимальная заглушка DBTaskResult для проверки статуса."""
-
-    def __init__(self, status):
-        self.status = status
 
 
 class _FakeRun:
@@ -34,33 +25,6 @@ class _FakeRun:
 
     def __init__(self, finished_at):
         self.finished_at = finished_at
-
-
-class EffectiveIntervalTests(SimpleTestCase):
-    """Упавшие задачи из FAST_RETRY_TASKS повторяются раньше."""
-
-    def test_failed_external_sync_retries_fast(self):
-        result = _FakeResult(TaskResultStatus.FAILED)
-        self.assertEqual(
-            effective_interval('sync_external_parties_codes', HOUR, result),
-            FAST_RETRY_INTERVAL,
-        )
-
-    def test_successful_external_sync_uses_full_interval(self):
-        result = _FakeResult(TaskResultStatus.SUCCESSFUL)
-        self.assertEqual(
-            effective_interval('sync_external_parties_codes', HOUR, result),
-            HOUR,
-        )
-
-    def test_other_tasks_are_not_fast_retried(self):
-        result = _FakeResult(TaskResultStatus.FAILED)
-        self.assertEqual(effective_interval('refresh_suz_token', HOUR, result), HOUR)
-
-    def test_no_last_run_uses_full_interval(self):
-        self.assertEqual(
-            effective_interval('sync_external_parties_codes', HOUR, None), HOUR
-        )
 
 
 class ScheduleRegistrationTests(SimpleTestCase):
@@ -88,14 +52,26 @@ class ScheduleRegistrationTests(SimpleTestCase):
         self.assertEqual(entries['sync_parties'], timedelta(minutes=10))
         self.assertTrue(hasattr(sync_parties_task, 'enqueue'))
 
-    def test_external_sync_interval_is_3_hours(self):
+    def test_external_sync_interval_is_4_hours(self):
         from datetime import timedelta
 
         from app_scheduler.management.commands.run_scheduler import SCHEDULE
 
         entries = {name: interval for name, interval, _ in SCHEDULE}
         self.assertEqual(
-            entries['sync_external_parties_codes'], timedelta(hours=3),
+            entries['sync_external_parties_codes'], timedelta(hours=4),
+        )
+
+    def test_external_sync_has_lower_priority_than_fast_tasks(self):
+        from app_scheduler.tasks import (
+            check_system_health_task,
+            sync_external_parties_codes_task,
+        )
+
+        self.assertEqual(sync_external_parties_codes_task.priority, -10)
+        self.assertGreater(
+            check_system_health_task.priority,
+            sync_external_parties_codes_task.priority,
         )
 
     def test_resolve_desync_task_in_schedule(self):

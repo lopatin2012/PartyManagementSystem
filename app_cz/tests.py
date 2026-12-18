@@ -272,6 +272,43 @@ class SyncCodesErrorDetailsTests(TestCase):
         self.party.refresh_from_db()
         self.assertNotIn('потребительская упаковка', self.party.last_sync_message or '')
 
+    @override_settings(EXTERNAL_CODES_FETCH_TIMEOUT=123)
+    def test_codes_fetch_uses_configured_timeout(self):
+        response = Mock()
+        response.status_code = 200
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            'is_error': False, 'sntins_camera': [], 'sntins_printer': [],
+        }
+        with patch(
+            'app_cz.services.code_sync.external_http.get',
+            return_value=response,
+        ) as mock_get:
+            result = code_sync.sync_codes_task(
+                url='http://127.0.0.1:8010',
+                task_id='task-1',
+                production_party_id=str(self.party.id),
+            )
+
+        self.assertFalse(result.get('has_error'))
+        self.assertEqual(mock_get.call_args.kwargs['timeout'], 123)
+
+    @override_settings(EXTERNAL_CODES_FETCH_TIMEOUT=7)
+    def test_timeout_reports_wait_seconds(self):
+        with patch(
+            'app_cz.services.code_sync.external_http.get',
+            side_effect=code_sync.requests.exceptions.ReadTimeout('read timed out'),
+        ):
+            result = code_sync.sync_codes_task(
+                url='http://127.0.0.1:8010',
+                task_id='task-1',
+                production_party_id=str(self.party.id),
+            )
+
+        self.assertTrue(result['has_error'])
+        self.assertIn('7 с', result['message'])
+        self.assertNotIn('timed out', result['message'])
+
 
 class CompletedTaskCodesNotFoundTests(TestCase):
     """404 по кодам завершённого задания не роняет синхронизацию."""
@@ -6558,3 +6595,304 @@ class RelinkUipSkusCommandTests(TestCase):
 
         uip.refresh_from_db()
         self.assertEqual(str(uip.product_sku_id), str(self.new_sku.id))
+
+
+class ReceiveExternalTaskLineResolutionTests(TestCase):
+    """Линия внешнего задания сопоставляется устойчиво (имя/цех/завод/uuid)."""
+
+    def setUp(self):
+        self.factory_a = Factory.objects.create(
+            name='Калач', ip_address='127.0.0.1', port_address=8000,
+        )
+        self.ws_a = Workshop.objects.create(factory=self.factory_a, name='Цех A')
+        self.line_a = Line.objects.create(
+            workshop=self.ws_a, name='Линия 12 весовой сыр 5',
+        )
+        self.factory_b = Factory.objects.create(name='Другой завод')
+        self.ws_b = Workshop.objects.create(factory=self.factory_b, name='Цех B')
+        self.line_b = Line.objects.create(
+            workshop=self.ws_b, name='Линия 12 весовой сыр 5',
+        )
+
+    def _receive(self, **payload):
+        payload.setdefault('status', 'В работе')
+        return code_sync.receive_external_task(payload)
+
+    def _party(self, task_uuid):
+        return ProductionParty.objects.get(external_number_task=task_uuid)
+
+    def test_normalizes_name_case_and_spaces(self):
+        result = self._receive(
+            uuid_str='task-line-norm',
+            line={'name': '  линия 12   ВЕСОВОЙ сыр 5 '},
+            workshop={'name': 'цех a'},
+        )
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-norm').line_id), str(self.line_a.id),
+        )
+
+    def test_workshop_disambiguates_same_line_name(self):
+        result = self._receive(
+            uuid_str='task-line-ws',
+            line={'name': self.line_b.name},
+            workshop={'name': 'Цех B'},
+        )
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-ws').line_id), str(self.line_b.id),
+        )
+
+    def test_source_factory_disambiguates_same_line_name(self):
+        result = code_sync.receive_external_task({
+            'uuid_str': 'task-line-factory',
+            'status': 'В работе',
+            'line': {'name': self.line_a.name},
+        }, source_factory=self.factory_b)
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-factory').line_id),
+            str(self.line_b.id),
+        )
+
+    def test_line_uuid_wins_over_renamed_name(self):
+        result = self._receive(
+            uuid_str='task-line-uuid',
+            line={'name': 'Новое имя', 'uuid_str': str(self.line_a.id)},
+        )
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-uuid').line_id), str(self.line_a.id),
+        )
+
+    def test_missing_line_inferred_from_uip_production_location(self):
+        sku = _create_sku()
+        line = Line.objects.create(workshop=self.ws_a, name='Линия для УИП')
+        ProductProductionLocation.objects.create(product_sku=sku, line=line)
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000000',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+
+        result = self._receive(
+            uuid_str='task-line-uip',
+            uip=uip.number,
+            line=None,
+        )
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-uip').line_id), str(line.id),
+        )
+
+    def test_get_factory_falls_back_to_uip_production_locations(self):
+        sku = _create_sku()
+        ProductProductionLocation.objects.create(
+            product_sku=sku, line=self.line_a,
+        )
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000001',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        party = ProductionParty.objects.create(
+            uip=uip,
+            production_party='1',
+            external_number_task='task-line-fallback',
+        )
+
+        self.assertEqual(
+            str(code_sync.get_factory_for_party(party).id),
+            str(self.factory_a.id),
+        )
+
+    def test_get_factory_ambiguous_joint_production_returns_none(self):
+        sku = _create_sku()
+        ProductProductionLocation.objects.create(
+            product_sku=sku, line=self.line_a,
+        )
+        ProductProductionLocation.objects.create(
+            product_sku=sku, line=self.line_b,
+        )
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000002',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        party = ProductionParty.objects.create(
+            uip=uip,
+            production_party='1',
+            external_number_task='task-line-ambiguous',
+        )
+
+        self.assertIsNone(code_sync.get_factory_for_party(party))
+
+    def test_get_factory_falls_back_to_other_party_same_uip(self):
+        sku = _create_sku()
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000005',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        ProductionParty.objects.create(
+            uip=uip,
+            line=self.line_b,
+            production_party='1',
+            external_number_task='task-line-history-1',
+        )
+        party = ProductionParty.objects.create(
+            uip=uip,
+            production_party='2',
+            external_number_task='task-line-history-2',
+        )
+
+        self.assertEqual(
+            str(code_sync.get_factory_for_party(party).id),
+            str(self.factory_b.id),
+        )
+
+    def test_renamed_line_falls_back_to_uip_location_at_source_factory(self):
+        sku = _create_sku()
+        line = Line.objects.create(workshop=self.ws_a, name='Линия старая')
+        ProductProductionLocation.objects.create(product_sku=sku, line=line)
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000004',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+
+        result = code_sync.receive_external_task({
+            'uuid_str': 'task-line-renamed',
+            'status': 'В работе',
+            'uip': uip.number,
+            'line': {'name': 'Линия новая'},
+        }, source_factory=self.factory_a)
+
+        self.assertFalse(result['has_error'])
+        self.assertEqual(
+            str(self._party('task-line-renamed').line_id), str(line.id),
+        )
+
+    def test_missing_line_created_in_known_workshop(self):
+        result = code_sync.receive_external_task({
+            'uuid_str': 'task-line-create',
+            'status': 'В работе',
+            'line': {'name': 'ULMA 300'},
+            'workshop': {'name': 'Цех A'},
+        }, source_factory=self.factory_a)
+
+        self.assertFalse(result['has_error'])
+        party = self._party('task-line-create')
+        self.assertIsNotNone(party.line_id)
+        self.assertEqual(party.line.name, 'ULMA 300')
+        self.assertEqual(
+            str(party.line.workshop_id), str(self.ws_a.id),
+        )
+
+    def test_missing_workshop_and_line_created_at_source_factory(self):
+        result = code_sync.receive_external_task({
+            'uuid_str': 'task-line-create-ws',
+            'status': 'В работе',
+            'line': {'name': 'Новая линия'},
+            'workshop': {'name': 'Новый цех'},
+        }, source_factory=self.factory_a)
+
+        self.assertFalse(result['has_error'])
+        party = self._party('task-line-create-ws')
+        self.assertIsNotNone(party.line_id)
+        self.assertEqual(party.line.name, 'Новая линия')
+        self.assertEqual(party.line.workshop.name, 'Новый цех')
+        self.assertEqual(
+            str(party.line.workshop.factory_id), str(self.factory_a.id),
+        )
+
+    def test_sync_codes_infers_line_and_factory_url(self):
+        sku = _create_sku()
+        line = Line.objects.create(
+            workshop=self.ws_a, name='Линия для синхронизации',
+        )
+        ProductProductionLocation.objects.create(product_sku=sku, line=line)
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000003',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        party = ProductionParty.objects.create(
+            uip=uip,
+            production_party='1',
+            external_number_task='task-line-sync',
+            is_external=True,
+            status=ProductionPartyStatusChoices.WORK,
+        )
+
+        with patch.object(
+            code_sync, 'sync_codes_task',
+            return_value={'has_error': False},
+        ) as mock_sync:
+            code_sync.sync_codes_for_party(party)
+
+        party.refresh_from_db()
+        self.assertEqual(str(party.line_id), str(line.id))
+        self.assertEqual(
+            mock_sync.call_args.kwargs['url'], 'http://127.0.0.1:8000',
+        )
+
+
+class UpsertCodesParentLinksTests(TestCase):
+    """Связи агрегации (parent_code) проставляются пакетно и корректно."""
+
+    def test_links_children_to_parent(self):
+        factory = Factory.objects.create(name='Завод')
+        workshop = Workshop.objects.create(factory=factory, name='Цех')
+        line = Line.objects.create(workshop=workshop, name='Линия')
+        sku = _create_sku()
+        sku.product.packagings.create(
+            level=PackagingLevelChoices.GROUP,
+            gtin='04601751026027',
+            quantity_inside=6,
+        )
+        uip = UIP.objects.create(
+            product_sku=sku,
+            number='04601751026019260101500320000010',
+            status=PartyStatusChoices.RESERVED_LOCAL,
+        )
+        party = ProductionParty.objects.create(
+            uip=uip,
+            line=line,
+            production_party='1',
+            external_number_task='task-parent-links',
+        )
+        default_packaging = sku.product.packagings.get(
+            level=PackagingLevelChoices.UNIT,
+        )
+
+        stats = code_sync._upsert_codes(
+            party,
+            default_packaging,
+            [
+                {'code': 'GROUP001', 'level': PackagingLevelChoices.GROUP},
+                {
+                    'code': 'UNIT001',
+                    'level': PackagingLevelChoices.UNIT,
+                    'parent_code': 'GROUP001',
+                },
+                {
+                    'code': 'UNIT002',
+                    'level': PackagingLevelChoices.UNIT,
+                    'parent_code': 'GROUP001',
+                },
+            ],
+        )
+
+        self.assertEqual(stats['created'], 3)
+        group = CISCode.objects.get(code='GROUP001')
+        unit_1 = CISCode.objects.get(code='UNIT001')
+        unit_2 = CISCode.objects.get(code='UNIT002')
+        self.assertIsNone(group.parent_id)
+        self.assertEqual(unit_1.parent_id, group.id)
+        self.assertEqual(unit_2.parent_id, group.id)

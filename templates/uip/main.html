@@ -179,8 +179,14 @@
         <div class="toolbar-info">
             Найдено: <span class="highlight">{{ total_count }}</span> УИП
             (зарезервировано: <span class="highlight">{{ reserved_count }}</span>)
+            <span class="period-label">· {{ period_label }}</span>
         </div>
         <div class="toolbar-actions">
+            <a class="btn-period {% if current_period == 'all' %}active{% endif %}"
+               href="{{ period_url }}"
+               title="{% if current_period == 'all' %}Показать УИП за последний месяц{% else %}Показать УИП за всё время{% endif %}">
+                {% if current_period == 'all' %}Только за месяц{% else %}Показать за всё время{% endif %}
+            </a>
             <a class="btn-desync {% if desync_only %}active{% endif %}"
                href="{% if desync_only %}{% if query_string %}?{{ query_string }}{% else %}?{% endif %}{% else %}{% if query_string %}?{{ query_string }}&{% else %}?{% endif %}desync=1{% endif %}"
                title="Показать только УИП в рассинхроне (is_desync)">

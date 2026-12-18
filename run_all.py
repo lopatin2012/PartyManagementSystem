@@ -36,9 +36,9 @@ def _uvicorn_flags() -> list:
 def _worker_process_count() -> int:
     """Сколько процессов run_tasks_worker запускать (WORKER_PROCESSES)."""
     try:
-        count = int(os.getenv('WORKER_PROCESSES', '1'))
+        count = int(os.getenv('WORKER_PROCESSES', '2'))
     except (TypeError, ValueError):
-        count = 1
+        count = 2
     return max(1, count)
 
 

@@ -1385,9 +1385,9 @@ def queue_max_ready_age_seconds() -> int:
 
 def queue_max_failed_per_hour() -> int:
     try:
-        return max(1, int(getattr(settings, 'QUEUE_MAX_FAILED_PER_HOUR', 5)))
+        return max(1, int(getattr(settings, 'QUEUE_MAX_FAILED_PER_HOUR', 10)))
     except (TypeError, ValueError):
-        return 5
+        return 10
 
 
 def get_queue_stats(hours: int = 1) -> dict:

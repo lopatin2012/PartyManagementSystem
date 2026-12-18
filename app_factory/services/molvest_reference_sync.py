@@ -6,6 +6,7 @@ from datetime import timedelta
 import requests
 
 from app_helper import external_http
+from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.utils import timezone
 
@@ -102,6 +103,13 @@ def _as_int(value, default=None):
 # Синхронизация цехов.
 # ==========================================
 
+def _normalize_name(value) -> str:
+    """Нормализует название для сопоставления (регистр, пробелы, ё)."""
+    text = str(value or '').replace('\xa0', ' ')
+    text = ' '.join(text.split())
+    return text.casefold().replace('ё', 'е')
+
+
 def _sync_workshops(url: str, factory: Factory, dry_run: bool) -> dict:
     summary = {'fetched': 0, 'created': 0, 'updated': 0, 'uuids_pushed': 0, 'errors': 0}
 
@@ -120,11 +128,33 @@ def _sync_workshops(url: str, factory: Factory, dry_run: bool) -> dict:
 
         existing = None
         if sup_uuid:
-            existing = Workshop.objects.filter(id=sup_uuid).first()
+            try:
+                existing = Workshop.objects.filter(id=sup_uuid).first()
+            except (ValidationError, ValueError, TypeError):
+                existing = None
         if existing is None:
             existing = Workshop.objects.filter(factory=factory, name=name).first()
 
         if existing:
+            # Переименование в Molvest: обновляем локальное название, иначе
+            # задания не находят цех/линию по имени.
+            if existing.name != name:
+                conflict = (
+                    Workshop.objects
+                    .filter(factory_id=existing.factory_id, name=name)
+                    .exclude(pk=existing.pk)
+                    .exists()
+                )
+                if conflict:
+                    logger.warning(
+                        f'Цех «{name}» уже существует на заводе '
+                        f'«{factory.name}» — переименование пропущено.'
+                    )
+                else:
+                    summary['updated'] += 1
+                    if not dry_run:
+                        existing.name = name
+                        existing.save(update_fields=['name'])
             # Возвращаем наш uuid, если во внешнем сервисе его ещё нет.
             if sup_uuid != str(existing.id):
                 if not dry_run and _push_uuid(url, WORKSHOP_SET_UUID_PATH, {
@@ -162,7 +192,11 @@ def _sync_lines(url: str, factory: Factory, dry_run: bool) -> dict:
         return summary
     summary['fetched'] = len(data)
 
-    workshops = {w.name: w for w in Workshop.objects.filter(factory=factory)}
+    workshops = list(Workshop.objects.filter(factory=factory))
+    workshops_by_name = {w.name: w for w in workshops}
+    workshops_by_norm = {}
+    for w in workshops:
+        workshops_by_norm.setdefault(_normalize_name(w.name), w)
 
     for item in data:
         name = (item.get('name') or '').strip()
@@ -172,19 +206,50 @@ def _sync_lines(url: str, factory: Factory, dry_run: bool) -> dict:
         sup_uuid = (item.get('uuid_str') or '').strip() or None
 
         workshop_name = (item.get('workshop_name') or '').strip()
-        workshop = workshops.get(workshop_name) if workshop_name else None
-        if workshop is None:
-            logger.warning(f'Линия «{name}»: не найден цех «{workshop_name}». Пропуск.')
-            summary['skipped'] += 1
-            continue
+        workshop = None
+        if workshop_name:
+            workshop = workshops_by_name.get(workshop_name)
+            if workshop is None:
+                workshop = workshops_by_norm.get(_normalize_name(workshop_name))
 
         existing = None
         if sup_uuid:
-            existing = Line.objects.filter(id=sup_uuid).first()
-        if existing is None:
+            try:
+                existing = (
+                    Line.objects
+                    .select_related('workshop')
+                    .filter(id=sup_uuid)
+                    .first()
+                )
+            except (ValidationError, ValueError, TypeError):
+                existing = None
+        if existing is None and workshop is not None:
             existing = Line.objects.filter(workshop=workshop, name=name).first()
 
         if existing:
+            target_workshop = workshop or existing.workshop
+            if (
+                    existing.name != name
+                    or str(existing.workshop_id) != str(target_workshop.id)
+            ):
+                conflict = (
+                    Line.objects
+                    .filter(workshop=target_workshop, name=name)
+                    .exclude(pk=existing.pk)
+                    .exists()
+                )
+                if conflict:
+                    logger.warning(
+                        f'Линия «{name}» уже существует в цехе '
+                        f'«{target_workshop.name}» — переименование пропущено.'
+                    )
+                    summary['skipped'] += 1
+                else:
+                    summary['updated'] += 1
+                    if not dry_run:
+                        existing.name = name
+                        existing.workshop = target_workshop
+                        existing.save(update_fields=['name', 'workshop'])
             if sup_uuid != str(existing.id):
                 if not dry_run and _push_uuid(url, LINE_SET_UUID_PATH, {
                     'name': name,
@@ -192,6 +257,11 @@ def _sync_lines(url: str, factory: Factory, dry_run: bool) -> dict:
                     'sup_uuid': str(existing.id),
                 }):
                     summary['uuids_pushed'] += 1
+            continue
+
+        if workshop is None:
+            logger.warning(f'Линия «{name}»: не найден цех «{workshop_name}». Пропуск.')
+            summary['skipped'] += 1
             continue
 
         summary['created'] += 1

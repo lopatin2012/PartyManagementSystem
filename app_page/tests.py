@@ -480,6 +480,51 @@ class UipListViewDesyncFilterTests(TestCase):
         self.assertEqual(response.context['total_count'], 2)
         self.assertFalse(response.context['desync_only'])
 
+    def test_default_period_shows_only_last_month(self):
+        from app_uip.models import UIP
+
+        fresh = self._uip('31', False)
+        old = self._uip('32', False)
+        UIP.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(days=40),
+        )
+
+        response = self.client.get(reverse('uip_list'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['total_count'], 1)
+        self.assertEqual(response.context['current_period'], 'month')
+        self.assertContains(response, fresh.number)
+        self.assertNotContains(response, old.number)
+
+    def test_period_all_shows_old_uips(self):
+        from app_uip.models import UIP
+
+        old = self._uip('33', False)
+        UIP.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(days=40),
+        )
+
+        response = self.client.get(
+            reverse('uip_list'), {'period': 'all'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['total_count'], 1)
+        self.assertEqual(response.context['current_period'], 'all')
+        self.assertContains(response, old.number)
+
+    def test_period_toggle_preserves_other_filters(self):
+        self._uip('34', True)
+
+        response = self.client.get(
+            reverse('uip_list'), {'desync': '1'},
+        )
+
+        self.assertEqual(
+            response.context['period_url'], '?desync=1&period=all',
+        )
+
     def test_status_summary_counts_all_statuses(self):
         from app_uip.models import PartyStatusChoices
 
