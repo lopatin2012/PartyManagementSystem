@@ -176,7 +176,9 @@
                     <td class="text-muted">{{ product.synced_at|date:"d.m.Y H:i" }}</td>
                     {% if is_admin %}
                     <td>
-                        {% if product.is_ready_for_production %}
+                        {% if product.has_local_product %}
+                        <span class="text-muted text-xs">Уже в системе</span>
+                        {% elif product.is_ready_for_production %}
                         <button class="btn-sm btn-create"
                                 onclick="createProductFromNK('{{ product.id }}', this)"
                                 title="Создать продукт из НК">
@@ -311,14 +313,17 @@ async function createProductFromNK(nkProductId, btn) {
         );
         if (result.is_error) {
             addLog('✗ Ошибка: ' + result.message, 'error');
+            btn.disabled = false;
+            btn.textContent = 'Создать';
         } else {
             addLog('✓ ' + result.message, 'success');
+            btn.style.display = 'none';
         }
     } catch (e) {
         addLog('✗ Ошибка сети: ' + e.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Создать';
     }
-    btn.disabled = false;
-    btn.textContent = 'Создать';
 }
 
 async function syncProducts() {
