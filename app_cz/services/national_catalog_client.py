@@ -1,8 +1,9 @@
 # app_cz/services/national_catalog_client.py
 
-# Клиент для работы с «Национальным каталогом» (раздел 10 «Методы "Национального
-# каталога"» из True_API_GIS_MT.txt). Методы каталога размещаются на базовом
-# адресе True API (/api/v3/true-api/nk/...) и требуют JWT-токена ГИС МТ.
+# Клиент для работы с API «Национального каталога» (docs.crpt.ru/gismt/API_НК/).
+# Методы АНК размещаются на отдельном хосте (апи.национальный-каталог.рф /
+# api.nk.sandbox.crptech.ru), URL /v3/... и /v4/..., и требуют JWT-токена
+# ГИС МТ (Authorization: Bearer) либо apikey.
 
 import logging
 import time
@@ -17,6 +18,7 @@ from app_cz.models import SUZAccount
 from app_cz.services.rate_limit import wait_nk_endpoint
 from app_cz.services.true_api_client import TrueAPIClient
 from app_cz.services.suz_client import get_true_api_session_token
+from app_cz.suz_config import SUZ
 from app_event.utils import log_event
 
 logger = logging.getLogger(__name__)
@@ -72,7 +74,7 @@ def _log_response_error(url: str, exc: Exception):
 def _extract_bad_good_ids(exc: Exception, good_ids: List[int]) -> List[int]:
     """Извлекает проблемные good_id из тела ошибки True API.
 
-    True API при 400 для батча /nk/product обычно возвращает в теле
+    API НК при 400 для батча /v3/feed-product обычно возвращает в теле
     errorResult/error_message с указанием конкретных good_id/gtin, которые
     не найдены или недоступны. Зная их, не нужно дробить батч пополам —
     достаточно повторить запрос один раз без проблемных ID.
@@ -116,9 +118,15 @@ def _extract_bad_good_ids(exc: Exception, good_ids: List[int]) -> List[int]:
 
     return [gid for gid in good_ids if gid in bad]
 
-# Размер батча для «Метод получения информации о товаре» (/nk/product).
-# Ограничение метода: не более 25 «good_id» в одном запросе (True_API_GIS_MT.txt).
+# Размер батча для «Метод получения информации о товаре» (/v3/feed-product).
+# Ограничение метода: не более 25 «good_id» в одном запросе (API_НК).
 PRODUCT_BATCH_SIZE = 25
+
+# Методы API Национального каталога (/v3/...).
+NK_ETAGSLIST_PATH = '/v3/etagslist'
+NK_PRODUCT_PATH = '/v3/feed-product'
+NK_CATEGORIES_PATH = '/v3/categories'
+NK_BRANDS_PATH = '/v3/brands'
 
 # «Справочник «Список поддерживаемых товарных групп»» (True_API_GIS_MT.txt).
 # Ключ — «Код в БД» товарной группы, возвращаемый в поле gismt_codes категории
@@ -226,11 +234,10 @@ def _extract_product_group(
 
 
 class NationalCatalogClient:
-    """Клиент «Национального каталога» (ГИС МТ).
+    """Клиент API «Национального каталога» (ГИС МТ).
 
-    Методы каталога размещаются на базовом адресе True API и аутентифицируются
-    единым токеном в формате UUID (Bearer), получаемым через
-    TrueAPIClient.get_token().
+    Методы АНК размещаются на отдельном хосте (`SUZ.nk_api`) и аутентифицируются
+    единым токеном ГИС МТ (Bearer), получаемым через TrueAPIClient.get_token().
     """
 
     PAGE_SIZE = 100
@@ -240,7 +247,7 @@ class NationalCatalogClient:
         # Словарь прогресса (при передаче — обновляется при ожидании лимита).
         self.progress = progress
         self.true_api_client = TrueAPIClient(user=user)
-        self.base_url = self.true_api_client.base_url
+        self.base_url = SUZ.nk_api.rstrip('/')
 
     def _on_rate_wait(self, delay: float):
         """Обновляет прогресс, когда запрос отложен из-за лимита ЧЗ."""
@@ -280,28 +287,58 @@ class NationalCatalogClient:
         headers = {**self._auth_headers(), **extra_headers}
         token_refreshed = False
 
-        # Соблюдаем документированные лимиты True API (True_API_GIS_MT.txt):
-        # /nk/product — не более 10 запросов за 5 минут, остальные методы НК —
-        # не более 10 запросов в секунду. Ожидание блокирует поток до слота.
-        wait_nk_endpoint(endpoint, on_wait=self._on_rate_wait)
+        # Соблюдаем документированные лимиты API НК (API_НК v5.71):
+        # 500 запросов за серию (5 минут), /v3/product, /v3/feed-product,
+        # /v3/short-product — 100 запросов за серию (5 минут).
+        # Ожидание блокирует поток до слота; на каждого ретрая тоже ждём слот.
         self._clear_rate_wait()
-
         last_error = None
         for attempt in range(RATE_LIMIT_RETRIES + 1):
+            wait_nk_endpoint(endpoint, on_wait=self._on_rate_wait)
+            self._clear_rate_wait()
             try:
                 response = external_http.request(
                     'nk',
                     method, url, timeout=30, headers=headers, **kwargs
                 )
-                # Лимит запросов: True API может вернуть 429 или 400 с текстом
-                # «лимит»/«Превышен» в теле. Повторяем с нарастающей паузой.
+                # Лимит запросов: API НК возвращает 429 с Retry-After
+                # (или 400 с текстом «лимит»/«Превышен» — старые ответы).
                 if _is_rate_limit_response(response):
-                    backoff = 30 * (2 ** attempt)
+                    retry_after = None
+                    try:
+                        retry_after = float(
+                            response.headers.get('Retry-After')
+                        )
+                    except (AttributeError, TypeError, ValueError):
+                        retry_after = None
+                    backoff = (
+                        retry_after
+                        if retry_after and retry_after > 0
+                        else 30 * (2 ** attempt)
+                    )
                     logger.warning(
-                        f'True API вернул {response.status_code} (лимит запросов) '
+                        f'API НК вернул {response.status_code} (лимит запросов) '
                         f'для {url} '
                         f'(попытка {attempt + 1}/{RATE_LIMIT_RETRIES + 1}), '
                         f'пауза {backoff} сек'
+                    )
+                    last_error = requests.exceptions.HTTPError(
+                        f'HTTP {response.status_code}: лимит запросов',
+                        response=response,
+                    )
+                    time.sleep(backoff)
+                    continue
+                # Сервис на обслуживании — по документации запрос повторяется.
+                if response.status_code in (502, 503, 504):
+                    backoff = 5 * (2 ** attempt)
+                    logger.warning(
+                        f'API НК вернул {response.status_code} для {url} '
+                        f'(попытка {attempt + 1}/{RATE_LIMIT_RETRIES + 1}), '
+                        f'пауза {backoff} сек'
+                    )
+                    last_error = requests.exceptions.HTTPError(
+                        f'HTTP {response.status_code}: сервис недоступен',
+                        response=response,
                     )
                     time.sleep(backoff)
                     continue
@@ -309,7 +346,7 @@ class NationalCatalogClient:
                     # Токен отозван или истёк — принудительно обновляем и
                     # повторяем запрос один раз.
                     logger.warning(
-                        f'True API вернул 401 для {url} — обновляем токен'
+                        f'API НК вернул 401 для {url} — обновляем токен'
                     )
                     get_true_api_session_token(force_refresh=True)
                     headers = {**self._auth_headers(), **extra_headers}
@@ -330,10 +367,14 @@ class NationalCatalogClient:
                 raise
 
         logger.error(
-            f'Превышен лимит запросов к Национальному каталогу: {url} '
+            f'Не удалось выполнить запрос к Национальному каталогу: {url} '
             f'после {RATE_LIMIT_RETRIES} повторных попыток'
         )
-        raise last_error
+        if last_error is not None:
+            raise last_error
+        raise requests.exceptions.HTTPError(
+            f'Запрос к Национальному каталогу не выполнен: {url}'
+        )
 
     def get_etags_list(
         self,
@@ -344,7 +385,7 @@ class NationalCatalogClient:
     ) -> Dict:
         """Список товаров владельца и их хешей (не более 100 записей за запрос).
 
-        URL: /nk/etagslist
+        URL: /v3/etagslist
         """
         params = {'format': 'json', 'offset': offset}
         if owner_inn:
@@ -353,7 +394,9 @@ class NationalCatalogClient:
             params['brand_id'] = brand_id
         if cat_id is not None:
             params['cat_id'] = cat_id
-        return self._make_request('GET', '/nk/etagslist', params=params)
+        return self._make_request(
+            'GET', NK_ETAGSLIST_PATH, params=params,
+        )
 
     def get_all_products(
         self,
@@ -404,9 +447,10 @@ class NationalCatalogClient:
         good_ids: Optional[List[int]] = None,
         gtins: Optional[List[str]] = None,
     ) -> List[Dict]:
-        """Информация о товарах по списку идентификаторов (батч).
+        """Информация о собственных товарах по списку идентификаторов (батч).
 
-        URL: /nk/product
+        URL: /v3/feed-product (возвращает карточки любого статуса, кроме
+        «Требует обработки»; для собственных карточек рекомендуется именно он).
         """
         params = {'format': 'json'}
         if good_ids:
@@ -418,7 +462,7 @@ class NationalCatalogClient:
         else:
             raise ValueError('Укажите good_ids или gtins')
 
-        data = self._make_request('GET', '/nk/product', params=params)
+        data = self._make_request('GET', NK_PRODUCT_PATH, params=params)
         return data.get('result') or []
 
     def fetch_products_resilient(
@@ -429,14 +473,15 @@ class NationalCatalogClient:
     ):
         """Безопасно получает товары по списку good_id.
 
-        True API возвращает 400 для ВСЕГО батча, если хотя бы один good_id
-        проблемный (удалён, чужой, набор и т.п.). При ошибке:
+        API НК возвращает 400 для ВСЕГО батча, если хотя бы один good_id
+        проблемный (удалён, чужой, набор и т.п.). При ошибке 400:
 
         1. Пытаемся вытащить проблемные good_id из тела ошибки (errorResult)
            — тогда повторяем запрос один раз без них (быстро);
         2. Если в теле ошибки ID нет — дробится батч пополам рекурсивно,
            чтобы изолировать проблемные ID.
 
+        5xx/401/сетевые ошибки не лечим дроблением — пробрасываем выше.
         Уже обнаруженные «плохие» good_id (known_bad) пропускаются сразу,
         чтобы не запрашивать их повторно в следующих батчах.
 
@@ -453,7 +498,12 @@ class NationalCatalogClient:
 
         try:
             return self.get_products(good_ids=pending), []
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.HTTPError as e:
+            # Дробим батч только при 400 (ошибка набора идентификаторов).
+            # 5xx/401/сетевые ошибки не лечим дроблением — пробрасываем выше.
+            status_code = getattr(getattr(e, 'response', None), 'status_code', None)
+            if status_code != 400:
+                raise
             # 1) Пробуем вытащить «плохие» good_id из тела ошибки.
             bad = _extract_bad_good_ids(e, pending)
             if bad:
@@ -464,12 +514,14 @@ class NationalCatalogClient:
                 try:
                     items = self.get_products(good_ids=rest)
                     return items, bad
-                except requests.exceptions.RequestException:
+                except requests.exceptions.HTTPError as e2:
+                    status2 = getattr(
+                        getattr(e2, 'response', None), 'status_code', None,
+                    )
+                    if status2 != 400:
+                        raise
                     # Остаток снова упал — дробим его.
                     pending = rest
-                    bad_set = set(bad)
-            else:
-                bad_set = set()
 
             # 2) Дробим пополам.
             if depth >= MAX_SPLIT_DEPTH or len(pending) <= 1:
@@ -491,9 +543,9 @@ class NationalCatalogClient:
         good_id: Optional[int] = None,
         gtin: Optional[str] = None,
     ) -> List[Dict]:
-        """Полная информация о товаре.
+        """Полная информация о собственном товаре.
 
-        URL: /nk/product
+        URL: /v3/feed-product
         """
         params = {'format': 'json'}
         if good_id is not None:
@@ -503,7 +555,7 @@ class NationalCatalogClient:
         else:
             raise ValueError('Укажите good_id или gtin')
 
-        data = self._make_request('GET', '/nk/product', params=params)
+        data = self._make_request('GET', NK_PRODUCT_PATH, params=params)
         return data.get('result') or []
 
     def get_categories(
@@ -514,7 +566,7 @@ class NationalCatalogClient:
     ) -> List[Dict]:
         """Дерево категорий товаров.
 
-        URL: /nk/categories
+        URL: /v3/categories
         """
         params = {'format': 'json'}
         if cat_id is not None:
@@ -524,7 +576,7 @@ class NationalCatalogClient:
         elif tnved is not None:
             params['tnved'] = tnved
 
-        data = self._make_request('GET', '/nk/categories', params=params)
+        data = self._make_request('GET', NK_CATEGORIES_PATH, params=params)
         return data.get('result') or []
 
     def get_brands(
@@ -532,13 +584,13 @@ class NationalCatalogClient:
     ) -> List[Dict]:
         """Список товарных знаков.
 
-        URL: /nk/brands
+        URL: /v3/brands
         """
         params = {'format': 'json', 'limit': limit, 'offset': offset}
         if name:
             params['name'] = name
 
-        data = self._make_request('GET', '/nk/brands', params=params)
+        data = self._make_request('GET', NK_BRANDS_PATH, params=params)
         return data.get('result') or []
 
 
@@ -556,8 +608,7 @@ def _categories_by_id(client: NationalCatalogClient) -> Dict[int, List[int]]:
 
 
 def _extract_card_state(item: Dict) -> str:
-    """Извлекает состояние карточки из ответа /nk/product."""
-    status = item.get('good_status', '')
+    """Извлекает состояние карточки из ответа /v3/feed-product."""
     mapping = {
         'draft': 'draft',
         'moderation': 'on_moderation',
@@ -566,7 +617,14 @@ def _extract_card_state(item: Dict) -> str:
         'published': 'published',
         'archived': 'in_archive',
     }
-    return mapping.get(status, '')
+    detailed = item.get('good_detailed_status') or []
+    if isinstance(detailed, str):
+        detailed = [detailed]
+    for status in detailed:
+        mapped = mapping.get(str(status))
+        if mapped:
+            return mapped
+    return mapping.get(item.get('good_status', ''), '')
 
 
 def _extract_state_condition(item: Dict) -> str:
@@ -611,6 +669,7 @@ def upsert_product(
         'etag': etag,
         'gtin': _extract_gtin(item),
         'name': item.get('good_name', ''),
+        'brand_name': item.get('brand_name') or '',
         'categories': item.get('categories', []),
         'image_url': _extract_image_url(item),
         'product_group': product_group,
@@ -634,10 +693,11 @@ def sync_products(
 ) -> Dict[str, int]:
     """Полная выгрузка товаров владельца из «Национального каталога» в БД.
 
-    1. Собирает список всех товаров (good_id + etag) через /nk/etagslist.
+    1. Собирает список всех товаров (good_id + etag) через /v3/etagslist.
     2. Один раз загружает дерево категорий для определения товарных групп.
-    3. Батчами получает информацию о товарах через /nk/product.
-    4. Создаёт/обновляет записи NationalCatalogProduct.
+    3. Батчами получает информацию о товарах через /v3/feed-product.
+    4. Создаёт/обновляет записи NationalCatalogProduct; карточки с тем же
+       etag, что и в локальном кэше, повторно не запрашиваются.
 
     Если owner_inn не передан, по умолчанию используется ИНН активной
     учётной записи СУЗ (SUZAccount.is_active=True).
@@ -656,7 +716,7 @@ def sync_products(
         progress=progress,
     )
     etags = {
-        int(product['good_id']): product.get('etag', '')
+        int(product['good_id']): str(product.get('etag') or '')
         for product in etag_products
     }
     categories_by_id = _categories_by_id(client)
@@ -667,20 +727,44 @@ def sync_products(
         progress['created'] = 0
         progress['updated'] = 0
         progress['phase'] = 'products'
+        progress['current_name'] = 'Проверка локального кэша...'
 
     created = updated = 0
+    skipped_unchanged = 0
     done = 0
     errors = 0
+    # Карточки с неизменившимся etag повторно не запрашиваем (етagslist).
+    existing_etags = {
+        int(good_id): str(etag or '')
+        for good_id, etag in (
+            NationalCatalogProduct.objects
+            .filter(good_id__in=list(etags.keys()))
+            .values_list('good_id', 'etag')
+        )
+    } if etags else {}
+
     # Найденные проблемные good_id — пропускаются во всех следующих батчах,
-    # чтобы не запрашивать их повторно (True API 400-ит весь батч из-за них).
+    # чтобы не запрашивать их повторно (API НК 400-ит весь батч из-за них).
     known_bad: set = set()
     for start in range(0, len(etag_products), PRODUCT_BATCH_SIZE):
         batch = etag_products[start : start + PRODUCT_BATCH_SIZE]
         good_ids = [int(product['good_id']) for product in batch]
-        # При ошибке батч дробится: один проблемный good_id не «роняет» все 25.
-        items, failed_ids = client.fetch_products_resilient(
-            good_ids, known_bad=known_bad
-        )
+        ids_to_fetch = [
+            good_id for good_id in good_ids
+            if not (
+                etags.get(good_id)
+                and existing_etags.get(good_id) == etags.get(good_id)
+            )
+        ]
+        skipped_unchanged += len(good_ids) - len(ids_to_fetch)
+
+        items = []
+        failed_ids = []
+        if ids_to_fetch:
+            # При ошибке батч дробится: один проблемный good_id не «роняет» все 25.
+            items, failed_ids = client.fetch_products_resilient(
+                ids_to_fetch, known_bad=known_bad
+            )
         if failed_ids:
             known_bad.update(failed_ids)
             errors += len(failed_ids)
@@ -711,6 +795,7 @@ def sync_products(
             progress['done'] = done
             progress['created'] = created
             progress['updated'] = updated
+            progress['skipped'] = skipped_unchanged
             progress['errors'] = errors
             if items:
                 progress['current_name'] = items[-1].get('good_name', '')
@@ -721,6 +806,7 @@ def sync_products(
         message=(
             f'Синхронизация Национального каталога: '
             f'создано {created}, обновлено {updated}, '
+            f'без изменений {skipped_unchanged}, '
             f'всего {len(etag_products)}, ошибок {errors}'
         ),
         actor=user.username,
@@ -729,5 +815,6 @@ def sync_products(
         'total': len(etag_products),
         'created': created,
         'updated': updated,
+        'skipped': skipped_unchanged,
         'errors': errors,
     }

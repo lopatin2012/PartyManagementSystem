@@ -5291,6 +5291,175 @@ class SuzRequestRateLimitTests(TestCase):
         )
 
 
+class NationalCatalogClientTests(TestCase):
+    """Клиент АНК: отдельный хост, /v3-методы, лимиты, ETag и парсинг карточки."""
+
+    def _client(self):
+        from app_cz.services.national_catalog_client import NationalCatalogClient
+
+        with patch(
+            'app_cz.services.true_api_client.get_true_api_session_token',
+            return_value={'token': 'UUID'},
+        ):
+            return NationalCatalogClient(user=None)
+
+    def test_uses_nk_host_and_v3_paths(self):
+        from django.conf import settings
+        from app_cz.suz_config import SUZ, SUZEnvironment, SUZUrls
+
+        client = self._client()
+        self.assertEqual(client.base_url, SUZ.nk_api.rstrip('/'))
+        if settings.DEBUG:
+            self.assertEqual(
+                SUZUrls(SUZEnvironment.SANDBOX).nk_api,
+                'https://api.nk.sandbox.crptech.ru',
+            )
+        else:
+            self.assertIn('национальный-каталог.рф', SUZ.nk_api)
+        with patch.object(client, '_make_request', return_value={}) as req:
+            client.get_etags_list()
+            self.assertEqual(req.call_args.args[:2], ('GET', '/v3/etagslist'))
+        with patch.object(client, '_make_request', return_value={}) as req:
+            client.get_products(good_ids=[1, 2])
+            self.assertEqual(req.call_args.args[:2], ('GET', '/v3/feed-product'))
+            self.assertEqual(req.call_args.kwargs['params']['good_ids'], '1;2')
+        with patch.object(client, '_make_request', return_value={}) as req:
+            client.get_product(good_id=5)
+            self.assertEqual(req.call_args.args[:2], ('GET', '/v3/feed-product'))
+
+    def test_upsert_parses_brand_and_detailed_status(self):
+        from app_cz.services.national_catalog_client import upsert_product
+
+        item = {
+            'good_id': 777,
+            'good_name': 'Товар',
+            'brand_name': 'Бренд',
+            'good_status': 'draft',
+            'good_detailed_status': ['moderation'],
+            'good_mark_flag': True,
+            'identified_by': [{
+                'type': 'gtin', 'value': '04601751020611', 'level': 'trade-unit',
+            }],
+        }
+        obj, _ = upsert_product(item, etag='hash-1')
+        self.assertEqual(obj.brand_name, 'Бренд')
+        self.assertEqual(obj.card_state, 'on_moderation')
+        self.assertEqual(obj.state_condition, 'ready_order_km')
+
+    def test_sync_products_skips_unchanged_etags(self):
+        from app_cz.services import national_catalog_client as ncc
+        from app_factory.models import NationalCatalogProduct
+
+        NationalCatalogProduct.objects.create(
+            good_id=1, etag='same', raw_data={'good_id': 1},
+            gtin='04601751020611', name='Старый',
+        )
+        fake_client = Mock()
+        fake_client.get_all_products.return_value = [
+            {'good_id': 1, 'etag': 'same'},
+            {'good_id': 2, 'etag': 'new'},
+        ]
+        fake_client.get_categories.return_value = []
+        fake_client.fetch_products_resilient.return_value = ([{
+            'good_id': 2,
+            'good_name': 'Новый',
+            'good_status': 'published',
+            'identified_by': [{
+                'type': 'gtin', 'value': '04601751020611',
+                'level': 'trade-unit',
+            }],
+        }], [])
+
+        with patch.object(
+            ncc, 'NationalCatalogClient', return_value=fake_client,
+        ):
+            result = ncc.sync_products(
+                user=Mock(username='admin'), owner_inn='1234567890',
+            )
+
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['created'], 1)
+        self.assertEqual(result['skipped'], 1)
+        fake_client.fetch_products_resilient.assert_called_once()
+        call_args = fake_client.fetch_products_resilient.call_args
+        self.assertEqual(call_args.args[0], [2])
+        self.assertTrue(
+            NationalCatalogProduct.objects.filter(
+                good_id=2, name='Новый',
+            ).exists()
+        )
+
+    def test_nk_rate_limits_match_docs(self):
+        from app_cz.services import rate_limit
+
+        with patch.object(
+            rate_limit.true_api_limiter, 'wait',
+        ) as wait:
+            rate_limit.wait_nk_endpoint('/v3/feed-product')
+            keys = [call.args[0] for call in wait.call_args_list]
+            self.assertEqual(keys, ['nk:global', 'nk:/v3/feed-product'])
+
+        with patch.object(
+            rate_limit.true_api_limiter, 'wait',
+        ) as wait:
+            rate_limit.wait_nk_endpoint('/v3/etagslist')
+            keys = [call.args[0] for call in wait.call_args_list]
+            self.assertEqual(keys, ['nk:global'])
+
+    def test_resilient_split_only_on_400(self):
+        import requests
+
+        client = self._client()
+        response_503 = Mock(status_code=503, text='')
+        err_503 = requests.exceptions.HTTPError('503', response=response_503)
+        with patch.object(client, 'get_products', side_effect=err_503):
+            with self.assertRaises(requests.exceptions.HTTPError):
+                client.fetch_products_resilient([1, 2])
+
+        response_400 = Mock(status_code=400, text='')
+        response_400.json.return_value = {'errorMessage': 'bad id 1'}
+        response_400.text = '{"errorMessage": "bad id 1"}'
+        err_400 = requests.exceptions.HTTPError('400', response=response_400)
+
+        def fake_get_products(good_ids=None, gtins=None):
+            if good_ids == [1, 2]:
+                raise err_400
+            if good_ids == [2]:
+                return [{'good_id': 2}]
+            raise AssertionError(f'unexpected ids: {good_ids}')
+
+        with patch.object(
+            client, 'get_products', side_effect=fake_get_products,
+        ):
+            items, failed = client.fetch_products_resilient([1, 2])
+        self.assertEqual(items, [{'good_id': 2}])
+        self.assertEqual(failed, [1])
+
+    def test_429_honors_retry_after(self):
+        client = self._client()
+        limited = Mock(
+            status_code=429, text='', headers={'Retry-After': '7'},
+        )
+        limited.json.return_value = {}
+        ok = Mock(status_code=200, text='', headers={})
+        ok.json.return_value = {'result': []}
+        with patch(
+            'app_cz.services.national_catalog_client.external_http.request',
+            side_effect=[limited, ok],
+        ) as request, patch.object(
+            client.true_api_client, 'get_token', return_value='UUID',
+        ), patch(
+            'app_cz.services.national_catalog_client.wait_nk_endpoint',
+        ), patch(
+            'app_cz.services.national_catalog_client.time.sleep',
+        ) as sleep:
+            result = client._make_request('GET', '/v3/etagslist')
+
+        self.assertEqual(result, {'result': []})
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(7.0)
+
+
 class NationalCatalogTokenRetryTests(SimpleTestCase):
     """НК: на 401 токен обновляется принудительно и запрос повторяется."""
 
