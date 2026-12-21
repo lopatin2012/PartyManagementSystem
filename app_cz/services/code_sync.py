@@ -1336,7 +1336,8 @@ def _get_parties_for_code_sync(since):
     Задания, по которым нужно забрать коды в текущем прогоне.
 
     - «В работе»/«Закрыто» — в пределах окна CODE_SYNC_WINDOW_DAYS;
-    - «Завершено» — если задание ждёт синхронизации (PENDING) или если
+    - «Завершено» — если задание ждёт синхронизации (PENDING), завершилось
+      с ошибкой синхронизации (ERROR — например, разовый 502) или если
       коды так и не были получены, а задание ещё в окне бэкфилла.
     """
     active = ProductionParty.objects.filter(
@@ -1353,12 +1354,16 @@ def _get_parties_for_code_sync(since):
         status=ProductionPartyStatusChoices.COMPLETED,
     )
 
-    # Сначала задания, которые ждут синхронизации (свежие изменения).
+    # Сначала задания, которые ждут синхронизации (свежие изменения), и
+    # завершённые задания с ошибкой прошлой синхронизации (их нужно повторить).
     # Не OR-им с проверкой кодов: LEFT JOIN по cis_codes размножает строки
     # задания на все его коды и съедает лимит.
     completed_ids = list(
         completed
-        .filter(sync_status=ProductionPartySyncStatusChoices.PENDING)
+        .filter(sync_status__in=[
+            ProductionPartySyncStatusChoices.PENDING,
+            ProductionPartySyncStatusChoices.ERROR,
+        ])
         .order_by('-created_at')
         .values_list('id', flat=True)[:COMPLETED_SYNC_LIMIT]
     )

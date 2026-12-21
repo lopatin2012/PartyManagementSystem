@@ -3853,6 +3853,18 @@ class CodeSyncFilterTests(TestCase):
 
         self.assertIn('completed-pending', self._synced_numbers())
 
+    def test_old_completed_error_retried(self):
+        """Завершённое задание с ошибкой синхронизации повторяется."""
+        from datetime import timedelta as _td
+        old = timezone.now() - _td(days=10)
+        self._party(
+            'completed-error', ProductionPartyStatusChoices.COMPLETED, old,
+            sync_status=ProductionPartySyncStatusChoices.ERROR,
+            last_sync_at=timezone.now(),
+        )
+
+        self.assertIn('completed-error', self._synced_numbers())
+
     def test_old_completed_without_codes_backfilled(self):
         """Ранее «синхронизированное» завершённое задание без кодов добирается."""
         from datetime import timedelta as _td
