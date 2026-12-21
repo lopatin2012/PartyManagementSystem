@@ -23,10 +23,14 @@ class SUZUrls:
             self.DOMAIN_SUZ = "https://suzgrid.crpt.ru"
             self.DOMAIN_TRUE_API = "https://markirovka.crpt.ru"
             self.DOMAIN_MILK = "https://milk.crpt.ru"
+            # API Национального каталога — отдельный хост (см. docs.crpt.ru/gismt/API_НК/).
+            # Punycode: xn--80aqu.xn----7sbabas4ajkhfocclk9d3cvfsa.xn--p1ai
+            self.DOMAIN_NK = "https://апи.национальный-каталог.рф"
         else:
             self.DOMAIN_SUZ = "https://suz.sandbox.crptech.ru"
             self.DOMAIN_TRUE_API = "https://markirovka.sandbox.crptech.ru"
             self.DOMAIN_MILK = "https://milk.sandbox.crptech.ru"
+            self.DOMAIN_NK = "https://api.nk.sandbox.crptech.ru"
 
     def _setup_endpoints(self):
         """Определение путей эндпоинтов."""
@@ -44,6 +48,9 @@ class SUZUrls:
         self.check_status_report = f"{self.DOMAIN_SUZ}/api/v3/report/info"
         self.get_information_about_receipt = f"{self.DOMAIN_SUZ}/api/v3/receipts/receipt"
         self.get_information_about_linked_document = f"{self.DOMAIN_SUZ}/api/v3/receipts/document"
+
+        # --- API Национального каталога (отдельный хост АНК) ---
+        self.nk_api = self.DOMAIN_NK
 
         # --- Эндпоинты True API (markirovka / markirovka.sandbox) ---
         self.true_api = f"{self.DOMAIN_TRUE_API}/api/v3/true-api"

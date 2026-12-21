@@ -3,12 +3,12 @@
 """
 Ограничитель частоты запросов к API «Честного Знака».
 
-Соблюдает документированные лимиты True API (True_API_GIS_MT.txt, v.708) и
-СУЗ-Облако (API_СУЗ_3.0.txt):
+Соблюдает документированные лимиты API Национального каталога (API_НК v5.71)
+и СУЗ-Облако (API_СУЗ_3.0.txt):
 
-- /nk/product — не более 10 запросов за 5 минут, до 25 good_id/gtin за запрос;
-- остальные методы Национального каталога — не более 10 запросов в секунду;
-- общий лимит True API — не более 50 запросов в секунду от участника оборота;
+- API НК, общий лимит — 500 запросов за серию (окно 5 минут);
+- API НК /v3/product, /v3/feed-product, /v3/short-product — 100 запросов
+  за серию (окно 5 минут), до 25 good_id/gtin за запрос;
 - СУЗ-Облако — не более 100 запросов в секунду на пару «IP и omsId».
 
 Для массовых операций СУЗ/True API (отчёты о нанесении, список резерва)
@@ -72,27 +72,31 @@ class RateLimiter:
 # Общий ограничитель True API (один на процесс).
 true_api_limiter = RateLimiter()
 
-# Лимиты True API по эндпоинтам (True_API_GIS_MT.txt).
-# /nk/product — 10 запросов за 5 минут (строго документировано).
-NK_PRODUCT_LIMIT = (10, 300)
-# Остальные методы НК — 10 запросов в секунду (консервативно).
-NK_OTHER_LIMIT = (10, 1)
-# Общий лимит True API — 50 запросов в секунду от участника оборота.
-TRUE_API_GLOBAL_LIMIT = (50, 1)
+# Лимиты API Национального каталога (API_НК v5.71, раздел 2.1).
+# Общий лимит по организации — 500 запросов за серию (окно 5 минут).
+NK_GLOBAL_LIMIT = (500, 300)
+# Частный лимит методов получения информации о товаре — 100 запросов за серию.
+NK_PRODUCT_LIMIT = (100, 300)
+NK_PRODUCT_ENDPOINTS = (
+    '/v3/product',
+    '/v3/short-product',
+    '/v3/feed-product',
+)
 # Консервативный лимит для массовых запросов СУЗ/True API (ЧЗ рекомендует
 # не более 100 в секунду, берём 10 с запасом).
 SUZ_REQUEST_LIMIT = (10, 1)
 
 
 def wait_nk_endpoint(endpoint: str, on_wait: Optional[Callable[[float], None]] = None):
-    """Ожидает разрешения для обращения к методу Национального каталога."""
-    if endpoint == '/nk/product':
-        limit, window = NK_PRODUCT_LIMIT
-    else:
-        limit, window = NK_OTHER_LIMIT
+    """Ожидает разрешения для обращения к методу API Национального каталога."""
     started = time.perf_counter()
-    true_api_limiter.wait(f'nk:{endpoint}', limit, window, on_wait=on_wait)
-    true_api_limiter.wait('true_api:global', *TRUE_API_GLOBAL_LIMIT, on_wait=on_wait)
+    true_api_limiter.wait(
+        'nk:global', *NK_GLOBAL_LIMIT, on_wait=on_wait,
+    )
+    if endpoint in NK_PRODUCT_ENDPOINTS:
+        true_api_limiter.wait(
+            f'nk:{endpoint}', *NK_PRODUCT_LIMIT, on_wait=on_wait,
+        )
 
     # Ожидание лимита — часть реальной нагрузки: видно в /monitoring/
     # отдельным сервисом cz_rate_limit.
