@@ -75,7 +75,11 @@ from app_cz.serializers import (
     CheckUipCzSerializer,
     CheckUipNumberCzSerializer,
 )
-from app_factory.models import Product, ProductSKU, NationalCatalogProduct, CardStateChoices, StateConditionChoices
+from app_factory.gtin import normalize_gtin
+from app_factory.models import (
+    Product, ProductSKU, ProductPackaging, NationalCatalogProduct,
+    CardStateChoices, StateConditionChoices,
+)
 
 from app_uip.models import UIP, ProductionParty, PartyStatusChoices, ProductionPartyStatusChoices, ProductionPartySyncStatusChoices
 from app_uip.services.reserve_accumulation import should_reserve_in_cz
@@ -1710,6 +1714,39 @@ class NationalCatalogView(TemplateView):
             start_item = 0
             end_item = 0
 
+        # Отмечаем товары, для которых продукт уже есть в СУП (привязанный
+        # Product или упаковка с тем же GTIN), чтобы не показывать «Создать».
+        page_products = list(page_obj.object_list)
+        nk_ids = [product.id for product in page_products]
+        gtin_candidates = set()
+        for product in page_products:
+            if product.gtin:
+                gtin_candidates.add(product.gtin)
+                gtin_candidates.add(normalize_gtin(product.gtin))
+        existing_nk_ids = set()
+        if nk_ids:
+            existing_nk_ids = set(
+                Product.objects
+                .filter(national_product_id__in=nk_ids)
+                .values_list('national_product_id', flat=True)
+            )
+        existing_gtins = set()
+        if gtin_candidates:
+            existing_gtins = set(
+                ProductPackaging.objects
+                .filter(gtin__in=gtin_candidates)
+                .values_list('gtin', flat=True)
+            )
+        for product in page_products:
+            candidates = set()
+            if product.gtin:
+                candidates.add(product.gtin)
+                candidates.add(normalize_gtin(product.gtin))
+            product.has_local_product = (
+                product.id in existing_nk_ids
+                or bool(candidates & existing_gtins)
+            )
+
         has_active_filters = bool(
             q or gtin_filter or product_group or card_state
             or state_condition or created_from or created_to or readiness
@@ -1718,7 +1755,7 @@ class NationalCatalogView(TemplateView):
         context.update({
             'title_name': 'Национальный каталог',
             'page_name': 'Национальный каталог',
-            'products': page_obj.object_list,
+            'products': page_products,
             'page_obj': page_obj,
             'paginator': paginator,
             'page_range': page_range,

@@ -5460,6 +5460,82 @@ class NationalCatalogClientTests(TestCase):
         sleep.assert_called_once_with(7.0)
 
 
+@override_settings(STORAGES={
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {
+        'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+    },
+})
+class NationalCatalogCreateButtonTests(TestCase):
+    """На /cz/nk/ кнопка «Создать» скрыта для уже существующих продуктов."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username='nk-admin', password='pass', email='a@a.a',
+        )
+        self.client.force_login(self.admin)
+        self._patchers = [
+            patch(
+                'config.context_processors.check_factories',
+                return_value={'is_ok': True, 'factories': []},
+            ),
+            patch(
+                'app_helper.service_helper.diagnose_service',
+                return_value={'is_available': True, 'checks': {'summary': {'ok': True}}},
+            ),
+        ]
+        for patcher in self._patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _nk(self, good_id, gtin, name):
+        return NationalCatalogProduct.objects.create(
+            good_id=good_id,
+            gtin=gtin,
+            name=name,
+            product_group='milk',
+            product_group_name='Молочная продукция',
+            card_state=CardStateChoices.PUBLISHED,
+            state_condition=StateConditionChoices.READY_ORDER_KM,
+        )
+
+    def test_create_button_hidden_when_product_exists(self):
+        from django.urls import reverse
+
+        linked_nk = self._nk(101, '04601751020611', 'Товар 1')
+        Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Товар 1',
+            shelf_life_in_days=14,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+            national_product=linked_nk,
+        )
+        gtin_nk = self._nk(102, '04601751020612', 'Товар 2')
+        existing = Product.objects.create(
+            group=ProductGroupChoices.MILK,
+            name='Товар 2 (локально)',
+            shelf_life_in_days=14,
+            item_condition=StateConditionChoices.READY_ORDER_KM,
+            card_status=CardStateChoices.PUBLISHED,
+        )
+        ProductPackaging.objects.create(
+            product=existing,
+            level=PackagingLevelChoices.UNIT,
+            gtin=gtin_nk.gtin,
+            quantity_inside=1,
+        )
+        free_nk = self._nk(103, '04601751020613', 'Новый товар')
+
+        response = self.client.get(reverse('national_catalog'))
+
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn(f"createProductFromNK('{free_nk.id}', this)", content)
+        self.assertNotIn(f"createProductFromNK('{linked_nk.id}', this)", content)
+        self.assertNotIn(f"createProductFromNK('{gtin_nk.id}', this)", content)
+
+
 class NationalCatalogTokenRetryTests(SimpleTestCase):
     """НК: на 401 токен обновляется принудительно и запрос повторяется."""
 
