@@ -20,7 +20,7 @@
 
 import logging
 from datetime import datetime, time, timedelta
-from time import monotonic
+from time import monotonic, sleep
 
 import requests
 
@@ -110,6 +110,12 @@ DEFAULT_EXTERNAL_SYNC_TIME_BUDGET_SECONDS = 45 * 60
 # Большие задания (десятки тысяч кодов) на сервере завода могут собираться
 # дольше 30 секунд — старый жёсткий лимит ронял синхронизацию по тайм-ауту.
 DEFAULT_CODES_FETCH_TIMEOUT_SECONDS = 180
+
+# Временные ответы прокси/шлюза перед сервером завода: разовый 502/503/504
+# не должен ронять синхронизацию — повторяем запрос несколько раз.
+PROXY_RETRY_STATUSES = (502, 503, 504)
+PROXY_RETRY_ATTEMPTS = 3
+PROXY_RETRY_DELAY_SECONDS = 2
 
 # Финальный статус задания — последняя синхронизация данных из него.
 FINAL_SYNC_STATUS = ProductionPartyStatusChoices.COMPLETED
@@ -326,6 +332,35 @@ def _normalize_name(value) -> str:
     text = str(value).replace('\xa0', ' ')
     text = ' '.join(text.split())
     return text.casefold().replace('ё', 'е')
+
+
+def _external_get_with_proxy_retry(
+        url: str, *, params=None, headers=None, timeout=30, label: str = '',
+):
+    """GET к серверу завода с повтором при временных 502/503/504 от прокси."""
+    response = None
+    for attempt in range(1, PROXY_RETRY_ATTEMPTS + 1):
+        response = external_http.get(
+            'factory', url, params=params, headers=headers, timeout=timeout,
+        )
+        if (
+            getattr(response, 'status_code', None) in PROXY_RETRY_STATUSES
+            and attempt < PROXY_RETRY_ATTEMPTS
+        ):
+            logger.warning(
+                'Временный ответ прокси %s при запросе %s%s — повтор %s/%s '
+                'через %s с.',
+                response.status_code,
+                url,
+                f' ({label})' if label else '',
+                attempt,
+                PROXY_RETRY_ATTEMPTS,
+                PROXY_RETRY_DELAY_SECONDS,
+            )
+            sleep(PROXY_RETRY_DELAY_SECONDS)
+            continue
+        return response
+    return response
 
 
 def _extract_ref(ref) -> tuple[str, str]:
@@ -1076,9 +1111,9 @@ def sync_codes_task(
             f'Запрос кодов из внешнего сервиса: task_id={task_id} '
             f'(тайм-аут {fetch_timeout} с)'
         )
-        response = external_http.get(
-            'factory', api_url, params=params, headers=headers,
-            timeout=fetch_timeout,
+        response = _external_get_with_proxy_retry(
+            api_url, params=params, headers=headers,
+            timeout=fetch_timeout, label=f'task_id={task_id}',
         )
         if response.status_code == 404:
             return _handle_codes_not_found(party, api_url)
@@ -1599,7 +1634,10 @@ def _fetch_external_tasks_changed_since(url: str, changed_since):
 
     try:
         logger.info(f'Запрос заданий из внешнего сервиса: changed_since={params["changed_since"]}')
-        response = external_http.get('factory', api_url, params=params, headers=headers, timeout=30)
+        response = _external_get_with_proxy_retry(
+            api_url, params=params, headers=headers, timeout=30,
+            label='задания',
+        )
         response.raise_for_status()
         payload = response.json()
     except requests.exceptions.RequestException as e:

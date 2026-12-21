@@ -85,6 +85,25 @@ class FetchExternalTasksChangedSinceTests(TestCase):
             )
         self.assertEqual(result, [{'uuid_str': 'abc'}])
 
+    def test_retries_transient_proxy_error(self):
+        response_502 = Mock(status_code=502)
+        response_200 = Mock(status_code=200)
+        response_200.raise_for_status.return_value = None
+        response_200.json.return_value = {
+            'is_error': False, 'count': 0, 'result': [],
+        }
+        with patch(
+            'app_cz.services.code_sync.external_http.get',
+            side_effect=[response_502, response_200],
+        ) as mock_get, patch.object(code_sync, 'sleep') as mock_sleep:
+            result = code_sync._fetch_external_tasks_changed_since(
+                'http://127.0.0.1:8000', timezone.now(),
+            )
+
+        self.assertEqual(result, [])
+        self.assertEqual(mock_get.call_count, 2)
+        mock_sleep.assert_called_once_with(code_sync.PROXY_RETRY_DELAY_SECONDS)
+
     def test_returns_empty_list_when_no_changes(self):
         response = Mock()
         response.raise_for_status.return_value = None
@@ -292,6 +311,62 @@ class SyncCodesErrorDetailsTests(TestCase):
 
         self.assertFalse(result.get('has_error'))
         self.assertEqual(mock_get.call_args.kwargs['timeout'], 123)
+
+    def test_transient_502_retried_successfully(self):
+        response_502 = Mock(status_code=502)
+        response_502.raise_for_status.side_effect = (
+            code_sync.requests.exceptions.HTTPError('502 Bad Gateway')
+        )
+        response_200 = Mock(status_code=200)
+        response_200.raise_for_status.return_value = None
+        response_200.json.return_value = {
+            'is_error': False, 'sntins_camera': [], 'sntins_printer': [],
+        }
+        with patch(
+            'app_cz.services.code_sync.external_http.get',
+            side_effect=[response_502, response_200],
+        ) as mock_get, patch.object(code_sync, 'sleep') as mock_sleep:
+            result = code_sync.sync_codes_task(
+                url='http://127.0.0.1:8010',
+                task_id='task-1',
+                production_party_id=str(self.party.id),
+            )
+
+        self.assertFalse(result.get('has_error'))
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(mock_sleep.call_count, 1)
+        self.party.refresh_from_db()
+        self.assertEqual(
+            self.party.sync_status,
+            ProductionPartySyncStatusChoices.SYNCED,
+        )
+
+    def test_persistent_502_returns_error_after_retries(self):
+        responses = []
+        for _ in range(code_sync.PROXY_RETRY_ATTEMPTS):
+            response = Mock(status_code=502)
+            response.raise_for_status.side_effect = (
+                code_sync.requests.exceptions.HTTPError('502 Bad Gateway')
+            )
+            responses.append(response)
+        with patch(
+            'app_cz.services.code_sync.external_http.get',
+            side_effect=responses,
+        ) as mock_get, patch.object(code_sync, 'sleep'):
+            result = code_sync.sync_codes_task(
+                url='http://127.0.0.1:8010',
+                task_id='task-1',
+                production_party_id=str(self.party.id),
+            )
+
+        self.assertTrue(result['has_error'])
+        self.assertIn('502', result['message'])
+        self.assertEqual(mock_get.call_count, code_sync.PROXY_RETRY_ATTEMPTS)
+        self.party.refresh_from_db()
+        self.assertEqual(
+            self.party.sync_status,
+            ProductionPartySyncStatusChoices.ERROR,
+        )
 
     @override_settings(EXTERNAL_CODES_FETCH_TIMEOUT=7)
     def test_timeout_reports_wait_seconds(self):
