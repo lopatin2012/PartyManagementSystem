@@ -25,6 +25,14 @@ HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 WEEK = timedelta(weeks=1)
 
+# Быстрый повтор задач, завершившихся ошибкой (в т.ч. синхронизация партий
+# и кодов при рассинхроне/ошибках завода): вместо полного интервала
+# повторяем через FAST_RETRY_INTERVAL.
+FAST_RETRY_INTERVAL = 5 * MINUTE
+FAST_RETRY_TASKS = {
+    'sync_external_parties_codes',
+}
+
 # Задача считается зависшей, если она RUNNING дольше этого времени.
 STALE_TASK_TIMEOUT = 30 * MINUTE
 # Но если прогресс задачи обновлялся недавно — она ещё жива, не трогаем.
@@ -86,6 +94,25 @@ def next_fixed_daily_run(name, last_run, now=None):
     if last_finished and last_finished >= target:
         target = target + timedelta(days=1)
     return target
+
+
+def effective_interval(name, interval, last_run):
+    """
+    Интервал до следующего запуска задачи.
+
+    Для задач из FAST_RETRY_TASKS, последний запуск которых завершился
+    ошибкой (FAILED), возвращается сокращённый интервал повтора.
+    """
+    if last_run is None or name not in FAST_RETRY_TASKS:
+        return interval
+    try:
+        from django_tasks.base import TaskResultStatus
+        failed_status = TaskResultStatus.FAILED
+    except Exception:
+        failed_status = 'FAILED'
+    if getattr(last_run, 'status', None) == failed_status:
+        return min(interval, FAST_RETRY_INTERVAL)
+    return interval
 
 
 # ==========================================
@@ -231,7 +258,9 @@ class Command(BaseCommand):
                 continue
 
             if last_run and last_run.finished_at:
-                next_run = last_run.finished_at + interval
+                next_run = last_run.finished_at + effective_interval(
+                    name, interval, last_run,
+                )
                 # Если время уже прошло — задача будет запущена при следующей проверке.
                 if next_run <= now:
                     next_run_display = 'сейчас (при следующей проверке)'
@@ -429,8 +458,8 @@ class Command(BaseCommand):
                 continue
 
             # Проверяем, прошло ли достаточно времени с последнего завершения.
-            # Упавшая задача тоже ждёт полный интервал расписания.
-            interval_to_use = interval
+            # Для упавших задач из FAST_RETRY_TASKS интервал сокращённый.
+            interval_to_use = effective_interval(name, interval, last_run)
             time_since = (now - last_run.finished_at).total_seconds()
             if time_since >= interval_to_use.total_seconds():
                 self._enqueue(

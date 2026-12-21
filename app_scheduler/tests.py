@@ -12,12 +12,48 @@ from django.utils import timezone
 from django_tasks.base import TaskResultStatus
 
 from app_scheduler.management.commands.run_scheduler import (
+    FAST_RETRY_INTERVAL,
     FIXED_DAILY_TIMES,
     HOUR,
     SCHEDULE,
+    effective_interval,
     is_fixed_daily_due,
     next_fixed_daily_run,
 )
+
+
+class _FakeResult:
+    """Минимальная заглушка DBTaskResult для проверки статуса."""
+
+    def __init__(self, status):
+        self.status = status
+
+
+class EffectiveIntervalTests(SimpleTestCase):
+    """Упавшая синхронизация повторяется через 5 минут."""
+
+    def test_failed_external_sync_retries_fast(self):
+        result = _FakeResult(TaskResultStatus.FAILED)
+        self.assertEqual(
+            effective_interval('sync_external_parties_codes', HOUR, result),
+            FAST_RETRY_INTERVAL,
+        )
+
+    def test_successful_external_sync_uses_full_interval(self):
+        result = _FakeResult(TaskResultStatus.SUCCESSFUL)
+        self.assertEqual(
+            effective_interval('sync_external_parties_codes', HOUR, result),
+            HOUR,
+        )
+
+    def test_other_tasks_are_not_fast_retried(self):
+        result = _FakeResult(TaskResultStatus.FAILED)
+        self.assertEqual(effective_interval('refresh_suz_token', HOUR, result), HOUR)
+
+    def test_no_last_run_uses_full_interval(self):
+        self.assertEqual(
+            effective_interval('sync_external_parties_codes', HOUR, None), HOUR
+        )
 
 
 class _FakeRun:
