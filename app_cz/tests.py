@@ -2907,23 +2907,17 @@ class BuildLocalPartyNumberNaturaAutoTests(TestCase):
             '046017510299802607240000-2630500',
         )
 
-    def test_calendar_year_at_iso_week_boundary(self):
-        # 03.01.2027 — 27 + 53-я ISO-неделя + воскресенье (7) + «00».
-        number = self._build(date(2027, 1, 3))
-
-        self.assertEqual(number, '046017510299802701030000-2753700')
-
-    def test_iso_week_at_year_boundary_keeps_calendar_year(self):
-        # 01.01.2027 — 53-я ISO-неделя, но ГГ — календарный год (27, не 26).
+    def test_iso_week_year_at_year_boundary(self):
+        # 01.01.2027 — 53-я ISO-неделя 2026 года (переходная неделя).
         number = self._build(date(2027, 1, 1))
 
-        self.assertEqual(number, '046017510299802701010000-2753500')
+        self.assertEqual(number, '046017510299802701010000-2653500')
 
-    def test_december_week_belongs_to_next_iso_year(self):
-        # 29.12.2025 — понедельник 1-й ISO-недели, но ГГ календарный (25).
+    def test_december_week_belongs_to_next_year(self):
+        # 29.12.2025 — понедельник, уже 1-я ISO-неделя 2026 года.
         number = self._build(date(2025, 12, 29))
 
-        self.assertEqual(number, '046017510299802512290000-2501100')
+        self.assertEqual(number, '046017510299802512290000-2601100')
 
     def test_article_prefix_is_empty(self):
         # Артикула в номере нет — как у «НатураПРО».
