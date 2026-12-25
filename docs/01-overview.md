@@ -57,7 +57,7 @@
 | Компонент | Технология |
 | --- | --- |
 | Язык | Python 3.14 |
-| Веб-фреймворк | Django 6.0.7 (ASGI / uvicorn) |
+| Веб-фреймворк | Django 6.1.4 (ASGI / uvicorn) |
 | REST API | Django REST Framework + drf-spectacular (Swagger) |
 | Фоновые задачи | django-tasks / django-tasks-db (очереди `default`, `emails`, `high-priority`) |
 | БД | PostgreSQL (рабочая `default` + архивная `archive`) |
