@@ -439,15 +439,14 @@ function onProductSelect(radio) {
     updateGenerateButtonState();
 }
 
-/** ISO-год, неделя и день недели (как date.isocalendar() в Python). */
+/** ISO-неделя и день недели (как date.isocalendar() в Python). */
 function getISOWeekAndDay(year, month, day) {
     const d = new Date(Date.UTC(year, month - 1, day));
     const dayNum = d.getUTCDay() || 7;
     d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-    const isoYear = d.getUTCFullYear();
-    const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
     const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
-    return { year: isoYear, week: weekNo, day: dayNum };
+    return { week: weekNo, day: dayNum };
 }
 
 /**
@@ -481,11 +480,12 @@ function buildLocalNumber(gtin, dateStr, article, type, party) {
     }
     if (type === 5) {
         // НатураПРО (авто): GTIN(14) + дата(6) + нули до 24 + «-» +
-        // ГГ + ISO-неделя(2) + день недели(1) + «00». Партия за день не
+        // ГГ + ISO-неделя(2) + день недели(1) + «00». ГГ — календарный год
+        // даты производства (как в дате ГГММДД). Партия за день не
         // передаётся: номер строится только по дате производства.
         const base = (gtin + datePart).padEnd(24, '0').slice(0, 24);
         const iso = getISOWeekAndDay(Number(yyyy), Number(mm), Number(dd));
-        const partyPart5 = String(iso.year % 100).padStart(2, '0') +
+        const partyPart5 = String(Number(yyyy) % 100).padStart(2, '0') +
             String(iso.week).padStart(2, '0') + String(iso.day) + '00';
         return base + '-' + partyPart5;
     }
@@ -545,14 +545,15 @@ function buildPreviewHint(gtin, dateStr, article, type, party, number) {
     if (type === 5) {
         const zeros = number.slice(gtin.length + datePart.length, 24);
         const iso = getISOWeekAndDay(Number(yyyy), Number(mm), Number(dd));
-        const partyPart5 = String(iso.year % 100).padStart(2, '0') +
+        const yearPart = String(Number(yyyy) % 100).padStart(2, '0');
+        const partyPart5 = yearPart +
             String(iso.week).padStart(2, '0') + String(iso.day) + '00';
         return '<span class="part-gtin">' + gtin + '</span>' +
             '<span class="part-date">' + datePart + '</span>' +
             '<span class="part-zeros">' + zeros + '</span>' +
             '<span class="part-party">-' + partyPart5 + '</span><br>' +
             '<small>GTIN(14) + дата ГГММДД(6) + нули до 24 + «-» + ' +
-            'ГГ(' + (iso.year % 100) + ') + ISO-неделя(' + iso.week + ') + ' +
+            'ГГ(' + yearPart + ') + ISO-неделя(' + iso.week + ') + ' +
             'день недели(' + iso.day + ') + «00». Партия формируется автоматически</small>';
     }
     if (type === 6 || type === 7) {
